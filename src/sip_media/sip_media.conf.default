@@ -36,6 +36,8 @@ video_bitrate_kbps=4096
 video_gop_n=25
 video_idr_interval=1
 video_brc_mode=0
+# H.264 profile-level-id advertised in SDP; encoder emits Main L3.0 (4d401e)
+#video_h264_profile_level_id=42e01e
 video_rtsp_periodic_idr_ms=0
 video_recording_enabled=0
 video_recording_path=/tmp/wibox-last-call.h264

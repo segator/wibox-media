@@ -30,6 +30,7 @@
 #include "audio_hw.h"        // Direct GADI audio hardware access
 #include "video_worker.h"    // In-daemon D1 H.264 RTP worker
 #include "rtsp_stream.h"     // Optional RTSP camera stream
+#include "sip_sdp.h"         // H.264 SDP profile-level-id
 #include "hardware_watchdog.h" // Main-loop-aware hardware watchdog
 #include "call_session.h"    // Correlated call lifecycle telemetry
 #include "runtime_config.h"  // Runtime value validation and normalization
@@ -3889,6 +3890,9 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
+    // Advertise the configured H.264 profile-level-id in SIP and RTSP SDP
+    sip_sdp_set_h264_profile_level_id(app_config.video_h264_profile_level_id);
+    rtsp_stream_set_h264_profile_level_id(app_config.video_h264_profile_level_id);
     start_rtsp_service();
 
     // Create SIP endpoint

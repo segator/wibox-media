@@ -24,6 +24,7 @@ typedef struct {
     int video_idr_interval;
     int video_brc_mode;
     int video_rtsp_periodic_idr_ms;
+    char video_h264_profile_level_id[8];
     // Secondary (hall) camera on intercom channel 2. Off by default;
     // unverified on hardware (see docs/sip_media.md).
     int video_secondary_enabled;

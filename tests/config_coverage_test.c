@@ -61,6 +61,7 @@ static int test_defaults_and_missing_file(void)
     CHECK_INT(config, developer_simulated_ding_opens_panel, 0);
     CHECK_INT(config, video_enabled, 0);
     CHECK_INT(config, video_bitrate_kbps, 4096);
+    CHECK_STR(config, video_h264_profile_level_id, "42e01e");
     CHECK_INT(config, ring_snapshot_delay_ms, 2000);
     CHECK_INT(config, video_secondary_enabled, 0);
     CHECK_INT(config, video_secondary_max_ms, 5000);
@@ -103,6 +104,7 @@ static int test_all_supported_keys(void)
         "video_idr_interval=2\n"
         "video_brc_mode=1\n"
         "video_rtsp_periodic_idr_ms=1000\n"
+        "video_h264_profile_level_id=4d401e\n"
         "video_secondary_enabled=1\n"
         "video_secondary_max_ms=7000\n"
         "ring_snapshot_delay_ms=1250\n"
@@ -173,6 +175,7 @@ static int test_all_supported_keys(void)
     CHECK_INT(config, video_idr_interval, 2);
     CHECK_INT(config, video_brc_mode, 1);
     CHECK_INT(config, video_rtsp_periodic_idr_ms, 1000);
+    CHECK_STR(config, video_h264_profile_level_id, "4d401e");
     CHECK_INT(config, video_secondary_enabled, 1);
     CHECK_INT(config, video_secondary_max_ms, 7000);
     CHECK_INT(config, ring_snapshot_delay_ms, 1250);
