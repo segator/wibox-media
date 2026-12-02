@@ -56,9 +56,14 @@ Tested WiBox stock firmware:
 
 - `V500.R001.A103.00.G0021.B007`
 - `V500.R001.A103.00.G0021.B010`
+- `V500.R001.A103.00.G0021.B013` (installed over serial)
 
 `V500.R001.A103.00.G0021.B013` blocks telnet, so first access requires serial.
 Newer versions should also be treated as serial-only until proven otherwise.
+When writing the first image with `dd` from the stock shell, pad it first
+(see [Getting Started](docs/getting_started.md#6-install-the-first-custom-image));
+on serial-only devices the U-Boot method in [Recovery](docs/recovery.md) is the
+most predictable install path.
 
 ## User Journey
 
@@ -239,6 +244,10 @@ per call.
 - [Getting Started](docs/getting_started.md): stock-to-custom install path.
 - [Recovery](docs/recovery.md): SSH, shell and U-Boot recovery paths.
 - [Serial TTL](docs/serial_ttl.md): wiring and U-Boot entry.
+- [Default Credentials](docs/credentials.md): stock and custom default
+  accounts and how to change the root password.
+- [Stock Firmware Reference](docs/stock_firmware.md): stock B013 partition
+  contents, services, backup checks and how to restore stock `/usr`.
 - [Runtime](docs/sip_media.md): SIP, media, MQTT, local test API and metrics.
 - [HomeKit via Scrypted](docs/homekit_scrypted.md): alternative to the SIP
   route; Apple Home doorbell with live video, talk-back and door lock.

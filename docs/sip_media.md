@@ -112,6 +112,17 @@ start audio-only until video is enabled from Home Assistant, retained MQTT, or
 
 On hangup or failure, it stops media and sends `STOP_CALL` when needed.
 
+Measured on a B013 unit with the default encoder settings, the D1 stream is
+H.264 Main profile level 3.0 (`profile-level-id` `4d401e`), 688x576 progressive
+at 25 fps, CABAC, no B-frames, about one IDR per second and about 4.2 Mbit/s at
+`video_bitrate_kbps=4096` (the bitrate unit is 1024 bit/s). RTP uses
+packetization mode 1 with FU-A fragments of at most 1200 bytes. The SIP and RTSP
+SDP currently advertise `profile-level-id=42e01e` (Constrained Baseline) and
+the RTSP SDP has no `sprop-parameter-sets`, so clients learn SPS/PPS from the
+first IDR. Strict decoders, such as browsers using OpenH264, may reject the
+mismatch. The camera image is real only while the outside panel line is open
+(ring or `START_CALL`); otherwise the encoder sends a blue frame.
+
 ## Audio Tuning
 
 The daemon uses direct GADI audio with PCMA/A-law at 8 kHz. The default audio

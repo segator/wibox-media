@@ -23,7 +23,16 @@ The updater:
 
 Do not use `dd` to `/dev/mtdblock4` for routine automatic updates. The updater
 uses the MTD character device because block-device writes can appear valid
-before reboot and still leave corrupted cramfs blocks afterwards.
+before reboot and still leave corrupted cramfs blocks afterwards. In
+particular, `dd` through `mtdblock4` can lose the last partial 64 KiB erase
+block of the image ([#57](https://github.com/segator/wibox-media/issues/57)).
+The updater erases every erase block the image touches, writes through
+`/dev/mtd4` and checks the MD5 by reading `/dev/mtd4` back, so it is not
+affected and needs no padding.
+
+`--image` accepts any file up to 11 MiB (`0x00b00000`) whose MD5 matches
+`--expected-md5`; it does not check that the file is a WiBox Media cramfs
+image. Double-check the file before using it.
 
 ## Configuration
 

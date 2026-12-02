@@ -54,6 +54,8 @@ For product/user context:
 - `docs/vds-bus.md` and `docs/coexistence.md` (VDS bus, shared building line)
 - `docs/updates.md`
 - `docs/architecture.md`
+- `docs/stock_firmware.md`
+- `docs/credentials.md`
 
 For low-level reverse-engineering context:
 
@@ -86,7 +88,8 @@ For low-level reverse-engineering context:
 | Device | WiBox GK7102S, ARM11 |
 | Camera | PAL CVBS sensor, D1 = 688x576 |
 | Default dev IP | `192.168.0.196` |
-| Default root password | `qv2008` |
+| Default root password | `qv2008` (stock rootfs hash, unchanged by this firmware) |
+| Serial console | 115200 8N1; `ttySGK2` per original guide (B007), `ttySGK0` on stock B013 |
 | Intercom serial | `/dev/ttySGK1` |
 | Custom `/usr` partition | `mtd4` |
 | Persistent config | `/mnt/mtd` |
