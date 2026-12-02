@@ -542,8 +542,9 @@ Hardware findings on the reference installation:
 Behaviour:
 
 - It only acts while the panel line is **already open** (`call_active`: an
-  established SIP call, the MQTT open-door context, a manual snapshot context
-  or a developer simulation). It never opens, re-opens or closes the line.
+  established SIP call, the MQTT open-door context, a manual snapshot context,
+  a street camera on demand hold or a developer simulation). It never opens,
+  re-opens or closes the line.
   Requests made while the line is idle or only ringing are refused.
 - On request the daemon sends F1 ON. After `video_secondary_max_ms` (default
   `5000`, clamped to `1000..15000`; an MQTT payload in milliseconds can shorten
@@ -615,6 +616,59 @@ after `door/unlocked`, and let the call end normally afterwards.
 If the image does not change, your installation does not use F1 for the hall
 camera (F1 may drive a lift, light or auxiliary door instead): turn
 `Hall Camera Enabled (experimental)` off.
+
+## Street Camera On Demand
+
+Off by default (`monitor_enabled=0`). Opens the idle VDS line so the street
+panel image reaches RTSP/HomeKit without a ring, like pressing the indoor
+monitor's auto switch-on button, for a bounded time.
+
+- `camera/main/set` = `ON` or `PRESS` sends `START_CALL` (`FB 14 01 20`); the
+  line is marked active exactly as for any other line owner. After
+  `monitor_max_seconds` (default `20`, clamped `5..60`) the daemon sends
+  `STOP_CALL` (`FB 14 00 1F`). `OFF` stops early.
+- Refused (logged, `wibox_main_camera_refusals_total`) when disabled
+  (`refused:disabled`), when the line is already open, a ring is in progress or
+  a SIP call exists (`refused:busy`), when a hold is already active
+  (`refused:already_active`; a second press does not extend it) or on a UART
+  error (`refused:uart_error`).
+- Ends early:
+  - a ring (`ALARM_REPORT`): `STOP_CALL` at once, then the ring is handled as
+    usual (snapshot, SIP call), reason `ring`;
+  - the line closed by anyone else (UART hang-up `FB 13 xx`, door-open clear,
+    ...): no command, reason `line_closed`;
+  - a SIP call established on the held line: the call takes the line over, no
+    `STOP_CALL`, reason `handover`; the line closes when the call ends;
+  - `OFF`, the feature turned off, or daemon shutdown: `STOP_CALL`.
+- The hall camera (F1) works while the street camera holds the line.
+
+**Shared-bus trade-off.** The VDS bus is shared with the whole building. While
+the line is held, other indoor monitors cannot use it and a visitor pressing
+the panel may get a busy tone instead of a ring (see
+[Coexistence](coexistence.md)). If the MCU does report the ring, the line is
+released immediately. Keep the duration short and do not automate frequent
+holds.
+
+```ini
+monitor_enabled=0       # Street Camera On Demand Enabled (HA switch, config)
+monitor_max_seconds=20  # Street Camera On Demand Duration (HA number, 5..60 s)
+```
+
+MQTT:
+
+```text
+wibox/<hostname>/camera/main/set          = ON | PRESS | OFF   (command, never retained)
+wibox/<hostname>/camera/main/state        = ON | OFF           (retained)
+wibox/<hostname>/camera/main/reason       = active | timeout | stopped | ring | line_closed |
+                                            handover | disabled | shutdown | idle | refused:<reason>
+wibox/<hostname>/camera/main/enabled/set  = ON | OFF           (retained setting)
+wibox/<hostname>/camera/main/max_seconds/set = 5..60           (retained setting)
+```
+
+Home Assistant discovery adds the `Show Street Camera` button (always shown;
+refused while disabled) and the two settings as configuration entities. A
+HomeKit switch can mirror `camera/main/state`; see
+[HomeKit Via Scrypted](homekit_scrypted.md#10-street-camera-on-demand).
 
 ## Home Assistant / MQTT
 
@@ -876,6 +930,8 @@ wibox_uart_push_state_total
 wibox_uart_f1_total
 wibox_secondary_camera_switches_total
 wibox_secondary_camera_refusals_total
+wibox_main_camera_requests_total
+wibox_main_camera_refusals_total
 ```
 
 Some Prometheus gauges expose lower-level runtime state for monitoring even

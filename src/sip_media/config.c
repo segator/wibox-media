@@ -64,6 +64,8 @@ void config_init_defaults(wibox_config_t* config) {
              sizeof(config->video_h264_profile_level_id), "%s", "42e01e");
     config->video_secondary_enabled = 0;
     config->video_secondary_max_ms = VIDEO_SECONDARY_DEFAULT_MS;
+    config->monitor_enabled = 0;
+    config->monitor_max_seconds = MONITOR_DEFAULT_SECONDS;
     config->ring_snapshot_delay_ms = 2000;
     config->video_recording_enabled = 0;
     strcpy(config->video_recording_path, "/tmp/wibox-last-call.h264");
@@ -124,6 +126,12 @@ int config_clamp_video_secondary_max_ms(int value_ms) {
     if (value_ms < VIDEO_SECONDARY_MIN_MS) return VIDEO_SECONDARY_MIN_MS;
     if (value_ms > VIDEO_SECONDARY_MAX_MS) return VIDEO_SECONDARY_MAX_MS;
     return value_ms;
+}
+
+int config_clamp_monitor_max_seconds(int value_seconds) {
+    if (value_seconds < MONITOR_MIN_SECONDS) return MONITOR_MIN_SECONDS;
+    if (value_seconds > MONITOR_MAX_SECONDS) return MONITOR_MAX_SECONDS;
+    return value_seconds;
 }
 
 static int parse_config_line(const char* line, wibox_config_t* config) {
@@ -216,6 +224,11 @@ static int parse_config_line(const char* line, wibox_config_t* config) {
     } else if (strcmp(key, "video_secondary_max_ms") == 0) {
         config->video_secondary_max_ms =
             config_clamp_video_secondary_max_ms(atoi(value));
+    } else if (strcmp(key, "monitor_enabled") == 0) {
+        config->monitor_enabled = atoi(value) ? 1 : 0;
+    } else if (strcmp(key, "monitor_max_seconds") == 0) {
+        config->monitor_max_seconds =
+            config_clamp_monitor_max_seconds(atoi(value));
     } else if (strcmp(key, "ring_snapshot_delay_ms") == 0) {
         config->ring_snapshot_delay_ms = atoi(value);
     } else if (strcmp(key, "video_recording_enabled") == 0) {
@@ -421,6 +434,8 @@ void config_print(const wibox_config_t* config) {
     printf("video_h264_profile_level_id = %s\n", config->video_h264_profile_level_id);
     printf("video_secondary_enabled = %d\n", config->video_secondary_enabled);
     printf("video_secondary_max_ms = %d\n", config->video_secondary_max_ms);
+    printf("monitor_enabled = %d\n", config->monitor_enabled);
+    printf("monitor_max_seconds = %d\n", config->monitor_max_seconds);
     printf("ring_snapshot_delay_ms = %d\n", config->ring_snapshot_delay_ms);
     printf("video_recording_enabled = %d\n", config->video_recording_enabled);
     printf("video_recording_path = %s\n", config->video_recording_path);

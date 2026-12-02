@@ -64,6 +64,10 @@ static int prometheus_secondary_switch_count;
 static int mqtt_secondary_enabled_state = -1;
 static int mqtt_secondary_max_ms_state = -1;
 static int prometheus_secondary_refused_count;
+static int mqtt_main_state = -1;
+static char mqtt_main_reason[64];
+static int prometheus_main_request_count;
+static int prometheus_main_refused_count;
 static int intercom_fail_command;
 static int mqtt_ring_state;
 static int mqtt_call_state;
@@ -188,7 +192,15 @@ static void reset_records(void) {
     mqtt_secondary_reason[0] = '\0';
     prometheus_secondary_switch_count = 0;
     prometheus_secondary_refused_count = 0;
+    mqtt_main_state = -1;
+    mqtt_main_reason[0] = '\0';
+    prometheus_main_request_count = 0;
+    prometheus_main_refused_count = 0;
     pthread_mutex_unlock(&intercom_record_mutex);
+    pthread_mutex_lock(&monitor_mutex);
+    monitor_active = 0;
+    monitor_generation++; /* invalidate timers from earlier tests */
+    pthread_mutex_unlock(&monitor_mutex);
     pthread_mutex_lock(&secondary_camera_mutex);
     secondary_camera_active = 0;
     secondary_camera_generation++; /* invalidate reverts from earlier tests */
@@ -1404,6 +1416,183 @@ static void test_audio_silence_health(void) {
     set_audio_engine_running(0);
 }
 
+static int main_reason_is(const char *reason) {
+    int matches;
+
+    pthread_mutex_lock(&intercom_record_mutex);
+    matches = strcmp(mqtt_main_reason, reason) == 0;
+    pthread_mutex_unlock(&intercom_record_mutex);
+    return matches;
+}
+
+static void test_main_camera_refusals(void) {
+    /* Disabled by default: refused, nothing on the wire. */
+    reset_records();
+    CHECK(request_main_camera(1, "test") == 0);
+    CHECK(intercom_count(INTERCOM_CMD_START_CALL) == 0);
+    CHECK(mqtt_main_state == 0 && main_reason_is("refused:disabled"));
+    CHECK(prometheus_main_refused_count == 1);
+
+    /* Line already open (panel call, snapshot, SIP...): busy. */
+    reset_records();
+    app_config.monitor_enabled = 1;
+    app_config.monitor_max_seconds = 20;
+    CHECK(ensure_intercom_call_open("test") == 1);
+    CHECK(request_main_camera(1, "test") == 0);
+    CHECK(main_reason_is("refused:busy"));
+    CHECK(intercom_count(INTERCOM_CMD_START_CALL) == 1);
+    CHECK(close_intercom_call("test") == 0);
+
+    /* Ring in progress: busy, the ring is never disturbed. */
+    reset_records();
+    app_config.monitor_enabled = 1;
+    handle_uart_frame(alarm_frame);
+    CHECK(get_ring_in_progress());
+    CHECK(request_main_camera(1, "test") == 0);
+    CHECK(main_reason_is("refused:busy"));
+    CHECK(intercom_count(INTERCOM_CMD_START_CALL) == 0);
+    CHECK(intercom_count(INTERCOM_CMD_STOP_CALL) == 0);
+
+    /* SIP call in progress: busy. */
+    reset_records();
+    app_config.monitor_enabled = 1;
+    fake_sip_state = SIP_CALL_STATE_CALLING;
+    CHECK(request_main_camera(1, "test") == 0);
+    CHECK(main_reason_is("refused:busy"));
+    fake_sip_state = SIP_CALL_STATE_IDLE;
+
+    /* UART failure: refused, inactive. */
+    reset_records();
+    app_config.monitor_enabled = 1;
+    intercom_fail_command = INTERCOM_CMD_START_CALL;
+    CHECK(request_main_camera(1, "test") == -1);
+    CHECK(!monitor_is_active());
+    CHECK(main_reason_is("refused:uart_error"));
+    intercom_fail_command = -1;
+}
+
+static void test_main_camera_timeout_and_stop(void) {
+    int i;
+
+    /* Opens the idle line, refuses a second press, STOPs after the hold. */
+    reset_records();
+    app_config.monitor_enabled = 1;
+    app_config.monitor_max_seconds = 1;   /* clamped to the 5 s minimum */
+    CHECK(request_main_camera(1, "test") == 1);
+    CHECK(monitor_is_active());
+    CHECK(get_call_active_status());
+    CHECK(intercom_count(INTERCOM_CMD_START_CALL) == 1);
+    CHECK(mqtt_main_state == 1 && main_reason_is("active"));
+    CHECK(prometheus_main_request_count == 1);
+    CHECK(request_main_camera(1, "test") == 0);
+    CHECK(mqtt_main_state == 1 && main_reason_is("refused:already_active"));
+    CHECK(intercom_count(INTERCOM_CMD_START_CALL) == 1);
+    for (i = 0; i < 140 && monitor_is_active(); i++) {
+        usleep(50000);
+    }
+    CHECK(!monitor_is_active());
+    CHECK(intercom_count(INTERCOM_CMD_STOP_CALL) == 1);
+    CHECK(!get_call_active_status());
+    CHECK(mqtt_main_state == 0 && main_reason_is("timeout"));
+
+    /* OFF stops early; OFF when idle sends nothing. */
+    reset_records();
+    app_config.monitor_enabled = 1;
+    app_config.monitor_max_seconds = 20;
+    CHECK(request_main_camera(1, "test") == 1);
+    CHECK(request_main_camera(0, "test") == 1);
+    CHECK(intercom_count(INTERCOM_CMD_STOP_CALL) == 1);
+    CHECK(mqtt_main_state == 0 && main_reason_is("stopped"));
+    CHECK(request_main_camera(0, "test") == 0);
+    CHECK(intercom_count(INTERCOM_CMD_STOP_CALL) == 1);
+
+    /* Disabling while active releases the bus. */
+    CHECK(request_main_camera(1, "test") == 1);
+    mqtt_set_int_setting_callback("monitor_enabled", 0, NULL);
+    CHECK(!monitor_is_active());
+    CHECK(intercom_count(INTERCOM_CMD_STOP_CALL) == 2);
+    CHECK(main_reason_is("disabled"));
+    mqtt_set_int_setting_callback("monitor_max_seconds", 999, NULL);
+    CHECK(app_config.monitor_max_seconds == 60);
+
+    /* A panel hang-up ends the hold without another STOP. */
+    reset_records();
+    app_config.monitor_enabled = 1;
+    app_config.monitor_max_seconds = 20;
+    CHECK(request_main_camera(1, "test") == 1);
+    {
+        static const unsigned char hangup1[4] = {0xfb, 0x13, 0x01, 0x1f};
+        handle_uart_frame(hangup1);
+    }
+    CHECK(!monitor_is_active());
+    CHECK(main_reason_is("line_closed"));
+    CHECK(intercom_count(INTERCOM_CMD_STOP_CALL) == 0);
+}
+
+static void test_main_camera_ring_releases_bus(void) {
+    const int expected[] = {
+        INTERCOM_CMD_START_CALL,   /* street camera on demand */
+        INTERCOM_CMD_STOP_CALL     /* ring: bus released at once */
+    };
+
+    reset_records();
+    app_config.monitor_enabled = 1;
+    app_config.monitor_max_seconds = 20;
+    app_config.sip_outgoing_call_enabled = 1;
+    CHECK(request_main_camera(1, "test") == 1);
+    handle_uart_frame(alarm_frame);
+    CHECK(!monitor_is_active());
+    CHECK(main_reason_is("ring"));
+    CHECK(!get_call_active_status());
+    CHECK(intercom_log_matches(expected, 2));
+    /* The ring flow carries on as usual. */
+    CHECK(get_ring_in_progress());
+    CHECK(strcmp(mqtt_last_media_state, "ringing") == 0);
+    CHECK(fake_make_call_count == 1 && fake_sip_state == SIP_CALL_STATE_CALLING);
+    fake_sip_state = SIP_CALL_STATE_IDLE;
+    on_call_state_change(SIP_CALL_STATE_CALLING, SIP_CALL_STATE_IDLE, NULL);
+    handle_uart_frame(handset_frame);
+}
+
+static void test_main_camera_sip_handover_and_f1(void) {
+    const int expected[] = {
+        INTERCOM_CMD_START_CALL,   /* street camera on demand */
+        INTERCOM_CMD_F1_ON,        /* hall camera while the monitor holds */
+        INTERCOM_CMD_F1_OFF,
+        INTERCOM_CMD_STOP_CALL     /* only when the SIP call ends */
+    };
+    int i;
+
+    reset_records();
+    app_config.monitor_enabled = 1;
+    app_config.monitor_max_seconds = 5;
+    app_config.video_secondary_enabled = 1;
+    app_config.video_secondary_max_ms = 5000;
+    CHECK(request_main_camera(1, "test") == 1);
+
+    /* The hall camera works while the monitor holds the line. */
+    CHECK(request_secondary_camera(0, "test") == 1);
+    CHECK(secondary_camera_revert(current_secondary_generation(), "test") == 1);
+
+    /* A SIP call answered on the held line takes it over: no STOP. */
+    fake_sip_state = SIP_CALL_STATE_ESTABLISHED;
+    on_call_state_change(SIP_CALL_STATE_RINGING, SIP_CALL_STATE_ESTABLISHED, NULL);
+    CHECK(!monitor_is_active());
+    CHECK(main_reason_is("handover"));
+    CHECK(get_call_active_status());
+    CHECK(intercom_count(INTERCOM_CMD_START_CALL) == 1);
+    CHECK(intercom_count(INTERCOM_CMD_STOP_CALL) == 0);
+    /* The cancelled timer never STOPs the call's line. */
+    for (i = 0; i < 4; i++) {
+        usleep(100000);
+    }
+    CHECK(intercom_count(INTERCOM_CMD_STOP_CALL) == 0);
+
+    fake_sip_state = SIP_CALL_STATE_IDLE;
+    on_call_state_change(SIP_CALL_STATE_ESTABLISHED, SIP_CALL_STATE_IDLE, NULL);
+    CHECK(intercom_log_matches(expected, 4));
+}
+
 int main(void) {
     test_dtmf_paths();
     test_intercom_and_call_transitions();
@@ -1423,6 +1612,10 @@ int main(void) {
     test_secondary_camera_line_close_sends_f1_off();
     test_secondary_camera_call_flow();
     test_secondary_camera_mqtt_settings();
+    test_main_camera_refusals();
+    test_main_camera_timeout_and_stop();
+    test_main_camera_ring_releases_bus();
+    test_main_camera_sip_handover_and_f1();
     test_vds_address_write_guard();
     test_backchannel_gate();
     test_rtsp_line_hold_settings();
@@ -1597,6 +1790,12 @@ void mqtt_publish_secondary_camera(int active, const char *reason) {
              reason ? reason : "");
     pthread_mutex_unlock(&intercom_record_mutex);
 }
+void mqtt_publish_main_camera(int active, const char *reason) {
+    pthread_mutex_lock(&intercom_record_mutex);
+    mqtt_main_state = active;
+    snprintf(mqtt_main_reason, sizeof(mqtt_main_reason), "%s", reason ? reason : "");
+    pthread_mutex_unlock(&intercom_record_mutex);
+}
 void mqtt_publish_media_state(const char *state) {
     mqtt_media_state_count++;
     snprintf(mqtt_last_media_state, sizeof(mqtt_last_media_state), "%s", state ? state : "");
@@ -1645,6 +1844,8 @@ void prometheus_inc_uart_push_state(void) {}
 void prometheus_inc_uart_f1(void) {}
 void prometheus_inc_secondary_camera_switch(void) { prometheus_secondary_switch_count++; }
 void prometheus_inc_secondary_camera_refused(void) { prometheus_secondary_refused_count++; }
+void prometheus_inc_main_camera_request(void) { prometheus_main_request_count++; }
+void prometheus_inc_main_camera_refused(void) { prometheus_main_refused_count++; }
 
 int audio_hw_start(int gpio, int samples, int gain, int volume) {
     (void)gpio; (void)samples; (void)gain; (void)volume; audio_start_count++; return 0;

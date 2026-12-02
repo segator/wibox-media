@@ -25,10 +25,14 @@ typedef struct {
     int video_brc_mode;
     int video_rtsp_periodic_idr_ms;
     char video_h264_profile_level_id[8];
-    // Secondary (hall) camera on intercom channel 2. Off by default;
-    // unverified on hardware (see docs/sip_media.md).
+    // Secondary (hall) camera via the F1 auxiliary output while the line is
+    // open. Off by default; installation-specific (see docs/sip_media.md).
     int video_secondary_enabled;
     int video_secondary_max_ms;
+    // Street camera on demand ("monitor"): opens the idle line with
+    // START_CALL for monitor_max_seconds. Off by default (shared bus).
+    int monitor_enabled;
+    int monitor_max_seconds;
     int ring_snapshot_delay_ms;
     int video_recording_enabled;
     char video_recording_path[256];
@@ -102,6 +106,14 @@ typedef struct {
  * [VIDEO_SECONDARY_MIN_MS, VIDEO_SECONDARY_MAX_MS].
  */
 int config_clamp_video_secondary_max_ms(int value_ms);
+
+/* Street camera on demand: hold time in seconds. */
+#define MONITOR_MIN_SECONDS 5
+#define MONITOR_MAX_SECONDS 60
+#define MONITOR_DEFAULT_SECONDS 20
+
+/** Clamp monitor_max_seconds to [MONITOR_MIN_SECONDS, MONITOR_MAX_SECONDS]. */
+int config_clamp_monitor_max_seconds(int value_seconds);
 
 int config_load(const char* config_file, wibox_config_t* config);
 

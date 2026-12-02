@@ -34,8 +34,8 @@ plus CRC), which the stock application never sends.
 | `FB 12 01 1E` | out | TRANSFER_CMD_UNLOCK_DOOR | Open the door, relay NO 1. |
 | `FB 13 00 1E` | in | HANG_UP 0x00 | Received when door times out without response (30 seconds) |
 | `FB 13 01 1F` | in | HANG_UP 0x01 | The MCU **declining the bus**: sent about 1 ms after a `START_CALL` it will not grant, most often because a conversation is up on the original monitor. Not a door opening. See [Coexistence](coexistence.md). |
-| `FB 14 00 1F` | out | StopStreamReader | End intercom call. |
-| `FB 14 01 20` | in/out | StartStreamReader | Start a door call. Received after call, success? Additional params. chn = 1, stream = 1 |
+| `FB 14 00 1F` | out | StopStreamReader | End intercom call. Also ends a street-camera-on-demand hold (timeout, `OFF`, ring). |
+| `FB 14 01 20` | in/out | StartStreamReader | Start a door call. Received after call, success? Additional params. chn = 1, stream = 1. Also sent by the opt-in street camera on demand (`camera/main/set`) to open the idle line; see `docs/sip_media.md`. |
 | `FB 14 11 30` | in/out | START_CALL_PANEL2 | Open intercom channel 2 ("PANEL2"), decoded from stock Sofia `CUart::OpenDoorBell(chn = 2)`. **Verified on hardware**: when idle the MCU accepts it (echoes the frame), but while channel 1 is open it refuses with `FB 13 01 1F` (HANG_UP_1) and the call ends. In the reference installation no camera is wired to channel 2 (blue picture). The daemon never sends it; incoming frames are only logged. The hall camera uses F1 (`FB 17 xx`). |
 | `FB 15 00 20` | out | CallGuard | Action to call guard. |
 | `FB 15 03 23` | in | CallGuard_Error_2 | Guardian not available. |

@@ -147,6 +147,10 @@ int main(void)
     prometheus_inc_secondary_camera_switch();
     prometheus_inc_secondary_camera_refused();
     prometheus_inc_secondary_camera_refused();
+    prometheus_inc_main_camera_request();
+    prometheus_inc_main_camera_refused();
+    prometheus_inc_main_camera_refused();
+    prometheus_inc_main_camera_refused();
     fake_wall_time = 900;
 
     CHECK(http_get(port, "/healthz", response, sizeof(response)) > 0);
@@ -168,6 +172,8 @@ int main(void)
     CHECK(strstr(response, "wibox_uart_f1_total 1") != NULL);
     CHECK(strstr(response, "wibox_secondary_camera_switches_total 1") != NULL);
     CHECK(strstr(response, "wibox_secondary_camera_refusals_total 2") != NULL);
+    CHECK(strstr(response, "wibox_main_camera_requests_total 1") != NULL);
+    CHECK(strstr(response, "wibox_main_camera_refusals_total 3") != NULL);
     uptime_line = strstr(response, "\nwibox_uptime_seconds ");
     CHECK(uptime_line != NULL);
     CHECK(sscanf(uptime_line + 1, "wibox_uptime_seconds %ld", &uptime_seconds) == 1);

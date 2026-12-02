@@ -55,6 +55,8 @@ typedef struct {
     unsigned long uart_f1_total;
     unsigned long secondary_camera_switches_total;
     unsigned long secondary_camera_refusals_total;
+    unsigned long main_camera_requests_total;
+    unsigned long main_camera_refusals_total;
     time_t last_ring;
     time_t last_unlock;
 } prometheus_state_t;
@@ -239,7 +241,13 @@ static void build_metrics(char* body, size_t body_size) {
              "wibox_secondary_camera_switches_total %lu\n"
              "# HELP wibox_secondary_camera_refusals_total Total refused secondary camera requests.\n"
              "# TYPE wibox_secondary_camera_refusals_total counter\n"
-             "wibox_secondary_camera_refusals_total %lu\n",
+             "wibox_secondary_camera_refusals_total %lu\n"
+             "# HELP wibox_main_camera_requests_total Total street camera on demand line openings.\n"
+             "# TYPE wibox_main_camera_requests_total counter\n"
+             "wibox_main_camera_requests_total %lu\n"
+             "# HELP wibox_main_camera_refusals_total Total refused street camera on demand requests.\n"
+             "# TYPE wibox_main_camera_refusals_total counter\n"
+             "wibox_main_camera_refusals_total %lu\n",
              snapshot.uart_frames_total,
              snapshot.uart_unknown_frames_total,
              snapshot.uart_alarm_reports_total,
@@ -249,7 +257,9 @@ static void build_metrics(char* body, size_t body_size) {
              snapshot.uart_push_state_total,
              snapshot.uart_f1_total,
              snapshot.secondary_camera_switches_total,
-             snapshot.secondary_camera_refusals_total);
+             snapshot.secondary_camera_refusals_total,
+             snapshot.main_camera_requests_total,
+             snapshot.main_camera_refusals_total);
 }
 
 static void send_response(int fd, int status, const char* status_text,
@@ -500,4 +510,12 @@ void prometheus_inc_secondary_camera_switch(void) {
 
 void prometheus_inc_secondary_camera_refused(void) {
     inc_ulong_metric(&prom_state.secondary_camera_refusals_total);
+}
+
+void prometheus_inc_main_camera_request(void) {
+    inc_ulong_metric(&prom_state.main_camera_requests_total);
+}
+
+void prometheus_inc_main_camera_refused(void) {
+    inc_ulong_metric(&prom_state.main_camera_refusals_total);
 }

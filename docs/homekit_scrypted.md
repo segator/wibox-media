@@ -21,6 +21,7 @@ normally uses one of them for answering calls.
 7. [Troubleshooting](#7-troubleshooting)
 8. [Security Notes](#8-security-notes)
 9. [Hall Camera (Experimental)](#9-hall-camera-experimental)
+10. [Street Camera On Demand](#10-street-camera-on-demand)
 
 ## 1. Overview
 
@@ -598,3 +599,51 @@ switcher on the F1 auxiliary output, the WiBox can show it during an open call
 with the `Show Hall Camera` button (F1 on for `video_secondary_max_ms`, then
 off); see `docs/sip_media.md`. Channel 2 (`PANEL2`, frame `FB 14 11 30`) is not
 the hall camera and ends an open call; the daemon never sends it.
+
+## 10. Street Camera On Demand
+
+HomeKit only shows the panel image while the VDS line is open. To look at the
+street without a ring, turn on `Street Camera On Demand Enabled` in Home
+Assistant (or `monitor_enabled=1`) and add a switch that drives
+`camera/main/set`. The WiBox opens the line for `monitor_max_seconds` (default
+20 s, 5-60) and closes it itself; the switch follows `camera/main/state`, so it
+turns off on its own when the hold ends (timeout, ring, hang-up, SIP call).
+
+The bus is shared with the whole building: while the line is held, other
+indoor monitors cannot use it and a visitor pressing the panel may get a busy
+tone. The WiBox releases the line at once when a ring is reported, and refuses
+to open it while the line, a ring or a SIP call is in progress. Keep the
+duration short.
+
+1. MQTT plugin → Add MQTT Device → `empty-script.ts`, for example
+   `Street Camera`. General: the same Subscription URL and credentials as the
+   ring sensor.
+2. Script:
+
+   ```js
+   // Street camera on demand: switch -> camera/main/set, state <- camera/main/state.
+   device.on = false;
+
+   mqtt.subscribe({
+     'camera/main/state': value => {
+       device.on = value.text === 'ON';
+     },
+   });
+
+   mqtt.handleTypes(ScryptedInterface.OnOff);
+
+   export default {
+     async turnOn() {
+       await mqtt.publish('camera/main/set', 'ON');    // not retained: the WiBox ignores retained commands
+     },
+     async turnOff() {
+       await mqtt.publish('camera/main/set', 'OFF');
+     },
+   };
+   ```
+
+3. Edit → **Type = Switch** → Extensions → HomeKit on (bridge mode is fine) →
+   restart the MQTT and HomeKit plugins.
+4. Put the switch in the same room as the doorbell. Turn it on, then open the
+   doorbell live view. If it turns straight off, check `camera/main/reason`
+   (`refused:disabled`, `refused:busy`, ...).
