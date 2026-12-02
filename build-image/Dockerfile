@@ -52,7 +52,7 @@ RUN curl -fsSL -o /tmp/pjproject.tar.gz \
     && rm -f /tmp/pjproject.tar.gz
 COPY pjsip/config_site.h pjlib/include/pj/config_site.h
 RUN set -eu; \
-    ./configure --host=${CROSS} CFLAGS="-O2 -g" \
+    ./configure --host=${CROSS} CFLAGS="-O2" \
       --disable-ssl --disable-sound --disable-video --disable-libsrtp \
       --disable-speex-aec --disable-speex-codec --disable-gsm-codec \
       --disable-ilbc-codec --disable-g722-codec --disable-g7221-codec \
