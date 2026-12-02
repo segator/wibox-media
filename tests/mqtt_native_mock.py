@@ -88,6 +88,10 @@ def send_initial_commands(conn):
     # cmos486-derived settings: table-driven, retained like the others.
     conn.sendall(publish("wibox/test/rtsp/intercom_line_enabled/set", "ON", retain=True))
     conn.sendall(publish("wibox/test/health/audio_silence_reboot/set", "ON", retain=True))
+    # Video status overlay: switch, number and UTF-8 text settings.
+    conn.sendall(publish("wibox/test/video/osd_status_enabled/set", "ON", retain=True))
+    conn.sendall(publish("wibox/test/video/osd_connecting_ms/set", "2000", retain=True))
+    conn.sendall(publish("wibox/test/video/osd_text_idle/set", "Idle \u2026", retain=True))
     # A retained VDS write must never be replayed; a live one reaches the daemon.
     conn.sendall(publish("wibox/test/vds/address/write/set", "7", retain=True))
     conn.sendall(publish("wibox/test/vds/address/write/set", "8"))
@@ -244,6 +248,10 @@ def main():
             return 1
     for topic, value in (("wibox/test/rtsp/intercom_line_enabled", "ON"),
                          ("wibox/test/health/audio_silence_reboot", "ON"),
+                         ("wibox/test/video/osd_status_enabled", "ON"),
+                         ("wibox/test/video/osd_connecting_ms", "2000"),
+                         ("wibox/test/video/osd_text_idle", "Idle \u2026"),
+                         ("wibox/test/video/osd_text_connecting", "Connecting camera\u2026"),
                          ("wibox/test/health/state", "OK")):
         if (topic, value) not in published:
             print(f"missing setting state publish {topic}={value}", file=sys.stderr)
@@ -409,6 +417,8 @@ def main():
         "audio_silence_reboot_enabled": "config",
         "main_camera": None,
         "monitor_enabled": "config", "monitor_max_seconds": "config",
+        "video_osd_status_enabled": "config", "video_osd_connecting_ms": "config",
+        "video_osd_text_idle": "config", "video_osd_text_connecting": "config",
     }
     discovered = {}
     for topic, payload in published:
@@ -497,6 +507,24 @@ def main():
                '"min":5,"max":60' in payload
                for topic, payload in published):
         print("missing street camera duration number discovery", file=sys.stderr)
+        return 1
+    for object_id, name in (("video_osd_text_idle", "Video Status Overlay Idle Text"),
+                            ("video_osd_text_connecting",
+                             "Video Status Overlay Connecting Text")):
+        if not any(topic == f"homeassistant/text/wibox_test_{object_id}/config" and
+                   f'"name":"{name}"' in payload and '"max":32' in payload
+                   for topic, payload in published):
+            print(f"missing {object_id} text discovery", file=sys.stderr)
+            return 1
+    if not any(topic == "homeassistant/switch/wibox_test_video_osd_status_enabled/config" and
+               '"name":"Video Status Overlay"' in payload
+               for topic, payload in published):
+        print("missing video status overlay switch discovery", file=sys.stderr)
+        return 1
+    if not any(topic == "homeassistant/number/wibox_test_video_osd_connecting_ms/config" and
+               '"min":0,"max":15000' in payload
+               for topic, payload in published):
+        print("missing video status overlay duration number discovery", file=sys.stderr)
         return 1
     if "wibox/test/camera/main/set" not in subscribed_topics:
         print("street camera command topic not subscribed", file=sys.stderr)

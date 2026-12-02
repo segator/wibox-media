@@ -48,7 +48,7 @@ endif
 # source files
 ################################################################################
 
-SOURCES = sip_media.c sip_calling.c sip_sdp.c sip_acl.c keyframe_request.c intercom.c config.c runtime_config.c mqtt.c prometheus.c audio_hw.c video_worker.c rtsp_stream.c hardware_watchdog.c call_session.c uart_protocol.c h264_annexb.c snapshot_file.c
+SOURCES = sip_media.c sip_calling.c sip_sdp.c sip_acl.c keyframe_request.c intercom.c config.c runtime_config.c mqtt.c prometheus.c audio_hw.c video_worker.c rtsp_stream.c hardware_watchdog.c call_session.c uart_protocol.c h264_annexb.c snapshot_file.c video_osd.c
 
 ################################################################################
 # define user cc flags
@@ -131,16 +131,17 @@ endif
 OBJECTS = $(SOURCES:.c=.o)
 
 # Header dependencies
-sip_media.o: sip_media.c sip_calling.h intercom.h config.h runtime_config.h mqtt.h prometheus.h audio_hw.h rtsp_stream.h call_session.h uart_protocol.h
+sip_media.o: sip_media.c sip_calling.h intercom.h config.h runtime_config.h mqtt.h prometheus.h audio_hw.h rtsp_stream.h call_session.h uart_protocol.h video_osd.h
 sip_calling.o: sip_calling.c sip_calling.h sip_sdp.h
 sip_sdp.o: sip_sdp.c sip_sdp.h
 intercom.o: intercom.c intercom.h
-config.o: config.c config.h
+config.o: config.c config.h video_osd.h
 runtime_config.o: runtime_config.c runtime_config.h
 audio_hw.o: audio_hw.c audio_hw.h ../audio_bridge/ap.c
-mqtt.o: mqtt.c mqtt.h config.h call_session.h
+mqtt.o: mqtt.c mqtt.h config.h call_session.h video_osd.h
 prometheus.o: prometheus.c prometheus.h mqtt.h
-video_worker.o: video_worker.c video_worker.h h264_annexb.h snapshot_file.h ../video_rtp_bridge/video_rtp_bridge.c
+video_worker.o: video_worker.c video_worker.h h264_annexb.h snapshot_file.h video_osd.h ../video_rtp_bridge/video_rtp_bridge.c
+video_osd.o: video_osd.c video_osd.h video_osd_font.h
 rtsp_stream.o: rtsp_stream.c rtsp_stream.h
 hardware_watchdog.o: hardware_watchdog.c hardware_watchdog.h ../watchdog_protocol.h
 call_session.o: call_session.c call_session.h

@@ -67,6 +67,10 @@ static int test_defaults_and_missing_file(void)
     CHECK_INT(config, video_secondary_max_ms, 5000);
     CHECK_INT(config, monitor_enabled, 0);
     CHECK_INT(config, monitor_max_seconds, 20);
+    CHECK_INT(config, video_osd_status_enabled, 0);
+    CHECK_INT(config, video_osd_connecting_ms, 3000);
+    CHECK_STR(config, video_osd_text_idle, "No call");
+    CHECK_STR(config, video_osd_text_connecting, "Connecting camera\xE2\x80\xA6");
     CHECK_INT(config, rtsp_enabled, 0);
     CHECK_INT(config, rtsp_intercom_line_enabled, 0);
     CHECK_INT(config, rtsp_intercom_line_max_seconds, 180);
@@ -117,6 +121,10 @@ static int test_all_supported_keys(void)
         "video_secondary_max_ms=7000\n"
         "monitor_enabled=1\n"
         "monitor_max_seconds=45\n"
+        "video_osd_status_enabled=1\n"
+        "video_osd_connecting_ms=2500\n"
+        "video_osd_text_idle=Line idle\n"
+        "video_osd_text_connecting=\"Starting camera\xE2\x80\xA6\"\n"
         "ring_snapshot_delay_ms=1250\n"
         "video_recording_enabled=1\n"
         "video_recording_path=/tmp/test-recording.h264\n"
@@ -196,6 +204,10 @@ static int test_all_supported_keys(void)
     CHECK_INT(config, video_secondary_max_ms, 7000);
     CHECK_INT(config, monitor_enabled, 1);
     CHECK_INT(config, monitor_max_seconds, 45);
+    CHECK_INT(config, video_osd_status_enabled, 1);
+    CHECK_INT(config, video_osd_connecting_ms, 2500);
+    CHECK_STR(config, video_osd_text_idle, "Line idle");
+    CHECK_STR(config, video_osd_text_connecting, "Starting camera\xE2\x80\xA6");
     CHECK_INT(config, ring_snapshot_delay_ms, 1250);
     CHECK_INT(config, video_recording_enabled, 1);
     CHECK_STR(config, video_recording_path, "/tmp/test-recording.h264");
@@ -292,12 +304,48 @@ static int test_video_secondary_clamp(void)
     return 0;
 }
 
+static int test_video_osd_keys(void)
+{
+    char low_path[] = "/tmp/wibox-config-osd-low-XXXXXX";
+    char high_path[] = "/tmp/wibox-config-osd-high-XXXXXX";
+    char contents[400];
+    wibox_config_t config;
+    size_t len;
+    int i;
+
+    CHECK(write_config(low_path, "video_osd_status_enabled=0\n"
+                                 "video_osd_connecting_ms=-5\n"
+                                 "video_osd_text_idle=\n") == 0);
+    CHECK(config_load(low_path, &config) == 0);
+    unlink(low_path);
+    CHECK_INT(config, video_osd_status_enabled, 0);
+    CHECK_INT(config, video_osd_connecting_ms, 0);
+    CHECK_STR(config, video_osd_text_idle, "");
+
+    /* 100 x U+00E3 is 200 bytes: cut to the buffer without splitting one. */
+    len = (size_t)snprintf(contents, sizeof(contents),
+                           "video_osd_connecting_ms=99999\nvideo_osd_text_connecting=");
+    for (i = 0; i < 100; i++) {
+        contents[len++] = '\xC3';
+        contents[len++] = '\xA3';
+    }
+    contents[len++] = '\n';
+    contents[len] = '\0';
+    CHECK(write_config(high_path, contents) == 0);
+    CHECK(config_load(high_path, &config) == 0);
+    unlink(high_path);
+    CHECK_INT(config, video_osd_connecting_ms, 15000);
+    CHECK(strlen(config.video_osd_text_connecting) == 126);
+    return 0;
+}
+
 int main(void)
 {
     if (test_defaults_and_missing_file() != 0 ||
         test_all_supported_keys() != 0 ||
         test_parse_errors_and_repo_passthrough() != 0 ||
-        test_video_secondary_clamp() != 0) {
+        test_video_secondary_clamp() != 0 ||
+        test_video_osd_keys() != 0) {
         return 1;
     }
     printf("RESULT config_coverage PASS\n");

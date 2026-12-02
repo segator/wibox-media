@@ -54,6 +54,7 @@ static int mqtt_vds_armed_state = -1;
 static char mqtt_last_int_setting_key[64];
 static int mqtt_last_int_setting_value = -1;
 static int mqtt_health_state = -1;
+static char mqtt_text_setting_last[192];
 static char mqtt_health_detail[96];
 static int rtsp_backchannel_enabled_state = -1;
 static rtsp_stream_backchannel_gate_t rtsp_backchannel_gate_fn;
@@ -1593,6 +1594,95 @@ static void test_main_camera_sip_handover_and_f1(void) {
     CHECK(intercom_log_matches(expected, 4));
 }
 
+static int osd_stub_ok(void *ctx) { (void)ctx; return 0; }
+static int osd_stub_show(void *ctx, const video_osd_bitmap_t *bitmap) {
+    (void)ctx;
+    (void)bitmap;
+    return 0;
+}
+static void osd_stub_close(void *ctx) { (void)ctx; }
+
+static video_osd_overlay_t osd_tick(video_osd_driver_t *driver, unsigned int offset_ms) {
+    video_osd_driver_tick(driver, video_osd_now_ms() + offset_ms);
+    return driver->shown;
+}
+
+/* Every line owner reaches the overlay through set_call_active_status(). */
+static void test_video_osd_line_hooks(void) {
+    static const unsigned char start_call[4] = {0xfb, 0x14, 0x01, 0x20};
+    static const unsigned char hangup1[4] = {0xfb, 0x13, 0x01, 0x1f};
+    const video_osd_backend_t backend = {
+        osd_stub_ok, osd_stub_show, osd_stub_ok, osd_stub_close, NULL
+    };
+    video_osd_driver_t driver;
+    char long_text[64];
+
+    reset_records();
+    CHECK(video_osd_setup() == 0);
+    mqtt_set_int_setting_callback("video_osd_status_enabled", 1, NULL);
+    CHECK(app_config.video_osd_status_enabled == 1);
+    CHECK(mqtt_last_int_setting_value == 1);
+    mqtt_set_int_setting_callback("video_osd_connecting_ms", 99999, NULL);
+    CHECK(app_config.video_osd_connecting_ms == VIDEO_OSD_CONNECTING_MS_MAX);
+    mqtt_set_int_setting_callback("video_osd_connecting_ms", 3000, NULL);
+    CHECK(app_config.video_osd_connecting_ms == 3000);
+
+    video_osd_driver_init(&driver, &backend);
+    CHECK(osd_tick(&driver, 0) == VIDEO_OSD_OVERLAY_IDLE);
+
+    /* Panel/handset START_CALL on the UART. */
+    handle_uart_frame(start_call);
+    CHECK(osd_tick(&driver, 0) == VIDEO_OSD_OVERLAY_CONNECTING);
+    CHECK(osd_tick(&driver, 10000) == VIDEO_OSD_OVERLAY_NONE);
+    handle_uart_frame(hangup1);
+    CHECK(osd_tick(&driver, 0) == VIDEO_OSD_OVERLAY_IDLE);
+
+    /* Street camera on demand opens and closes the line too. */
+    reset_records();
+    app_config.monitor_enabled = 1;
+    app_config.monitor_max_seconds = 20;
+    CHECK(request_main_camera(1, "test") == 1);
+    CHECK(osd_tick(&driver, 0) == VIDEO_OSD_OVERLAY_CONNECTING);
+    CHECK(request_main_camera(0, "test") == 1);
+    CHECK(osd_tick(&driver, 0) == VIDEO_OSD_OVERLAY_IDLE);
+    app_config.monitor_enabled = 0;
+
+    /* Hall camera switch while the line is open restarts "connecting". */
+    reset_records();
+    app_config.video_secondary_enabled = 1;
+    app_config.video_secondary_max_ms = 5000;
+    CHECK(ensure_intercom_call_open("test") == 1);
+    CHECK(osd_tick(&driver, 10000) == VIDEO_OSD_OVERLAY_NONE);
+    CHECK(request_secondary_camera(0, "test") == 1);
+    CHECK(osd_tick(&driver, 0) == VIDEO_OSD_OVERLAY_CONNECTING);
+    close_intercom_call("test");
+    CHECK(osd_tick(&driver, 0) == VIDEO_OSD_OVERLAY_IDLE);
+    app_config.video_secondary_enabled = 0;
+
+    /* Text entities: stored, truncated to 32 characters and echoed. */
+    mqtt_set_text_setting_callback("video_osd_text_idle", "Line idle", NULL);
+    CHECK(strcmp(app_config.video_osd_text_idle, "Line idle") == 0);
+    CHECK(strcmp(mqtt_text_setting_last, "video_osd_text_idle=Line idle") == 0);
+    mqtt_set_text_setting_callback("video_osd_text_connecting",
+                                   "Starting camera\xE2\x80\xA6", NULL);
+    CHECK(strcmp(app_config.video_osd_text_connecting,
+                 "Starting camera\xE2\x80\xA6") == 0);
+    memset(long_text, 'y', 40);
+    long_text[40] = '\0';
+    mqtt_set_text_setting_callback("video_osd_text_idle", long_text, NULL);
+    CHECK(strlen(app_config.video_osd_text_idle) == VIDEO_OSD_TEXT_MAX_CHARS);
+    mqtt_set_text_setting_callback("video_osd_text_idle", NULL, NULL);
+    CHECK(app_config.video_osd_text_idle[0] == '\0');
+    mqtt_text_setting_last[0] = '\0';
+    mqtt_set_text_setting_callback("unknown_text", "x", NULL);
+    mqtt_set_text_setting_callback(NULL, "x", NULL);
+    CHECK(mqtt_text_setting_last[0] == '\0');
+
+    video_osd_driver_stop(&driver);
+    mqtt_set_int_setting_callback("video_osd_status_enabled", 0, NULL);
+    video_osd_teardown();
+}
+
 int main(void) {
     test_dtmf_paths();
     test_intercom_and_call_transitions();
@@ -1620,6 +1710,7 @@ int main(void) {
     test_backchannel_gate();
     test_rtsp_line_hold_settings();
     test_audio_silence_health();
+    test_video_osd_line_hooks();
     if (call_session_ready) {
         call_session_destroy(&current_call_session);
         call_session_ready = 0;
@@ -1756,6 +1847,10 @@ void mqtt_publish_vds_write_armed(int armed) { mqtt_vds_armed_state = armed; }
 void mqtt_publish_int_setting(const char *key, int value) {
     snprintf(mqtt_last_int_setting_key, sizeof(mqtt_last_int_setting_key), "%s", key);
     mqtt_last_int_setting_value = value;
+}
+void mqtt_publish_text_setting(const char *key, const char *value) {
+    snprintf(mqtt_text_setting_last, sizeof(mqtt_text_setting_last), "%s=%s",
+             key ? key : "", value ? value : "");
 }
 void mqtt_publish_health(int ok, const char *detail) {
     mqtt_health_state = ok;
