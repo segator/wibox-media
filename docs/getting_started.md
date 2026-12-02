@@ -15,24 +15,42 @@ Tested stock firmware versions:
 
 - `V500.R001.A103.00.G0021.B007`
 - `V500.R001.A103.00.G0021.B010`
+- `V500.R001.A103.00.G0021.B013` (serial only; tested with `v0.18.1`)
 
 Known caveat:
 
-- `V500.R001.A103.00.G0021.B013` blocks telnet. Use serial for B013 or newer.
+- `V500.R001.A103.00.G0021.B013` blocks telnet: its stock `/usr/run.sh` has
+  `telnetd` commented out. Use serial for B013 or newer.
 
 If you have B007/B010 and telnet works, serial is not required for the first
 install. If telnet does not work, use [Serial TTL](serial_ttl.md).
+
+Partition layout, stock services and the differences between the stock and
+custom `/usr` are in [Stock Firmware Reference](stock_firmware.md).
 
 ## 2. Get A Shell
 
 Use one of these paths:
 
-- Telnet on B007/B010 when available.
-- Serial shell when telnet is unavailable.
+- Telnet on B007/B010 when available. Log in as `root` / `qv2008`.
+- Serial shell when telnet is unavailable. On earlier stock firmware the
+  console offers a `login:` prompt (`root` / `qv2008`). On stock B013
+  (observed 2026-12) the console shows the vendor Sofia log stream and CLI;
+  type `shell` and press Enter to get `/var #`. If Sofia asks for a login, it
+  is `root` / `aszeno`.
 - U-Boot recovery only when Linux does not boot far enough to provide a shell.
 
 For serial wiring and terminal settings, read [Serial TTL](serial_ttl.md).
-For dead-boot recovery, read [Recovery](recovery.md).
+For dead-boot recovery, read [Recovery](recovery.md). Default accounts are
+listed in [Default Credentials](credentials.md).
+
+If the stock device has no Wi-Fi connection (`ifconfig wlan0` shows no address
+and the console repeats `DHCP:send raw packet, failed!`), the `nc` steps below
+cannot reach your computer. Either connect it with the vendor app first, or
+create `/mnt/mtd/wpa_supplicant.conf` as shown in
+[Optional manual configuration](#optional-manual-configuration) and start
+`wpa_supplicant`/`udhcpc` on `wlan0` by hand, or use the U-Boot-only install
+in [Recovery](recovery.md#4-u-boot-recovery), which needs no network.
 
 ## 3. Back Up Factory Flash
 
@@ -59,6 +77,18 @@ done
 ```
 
 Replace `192.168.1.100` with your computer's IP on the same network.
+
+The listener syntax above is GNU/traditional netcat. macOS and other BSD
+`nc` builds reject `-p` together with `-l`; use `nc -l 8888` instead. Start
+the computer loop before the WiBox loop; if a listener starts late, every file
+is shifted by one index.
+
+Check the result before flashing anything: the seven files must be 262,144,
+65,536, 1,966,080, 2,293,760, 11,599,872, 524,288 and 65,536 bytes, and
+`mtd4.img` must start with the cramfs magic `45 3d cd 28`. The
+[Stock Firmware Reference](stock_firmware.md#back-up-the-stock-firmware)
+describes how to recognise each partition. Keep the backup private: `mtd5`
+holds vendor cloud credentials and Wi-Fi settings.
 
 ## 4. Configure Persistent WiFi
 
@@ -137,40 +167,83 @@ Local builds write the image to `release/latest`.
 
 ## 6. Install The First Custom Image
 
-Use `nc` to transfer the image because stock firmware cannot fetch GitHub HTTPS
-assets directly.
+There are two ways to write the first image. Both were used on a B013 unit.
 
-On your computer:
+- **U-Boot over serial** ([Recovery](recovery.md#4-u-boot-recovery)): slower
+  (about 8 minutes of YMODEM transfer), needs no network, and every step is
+  checked with `crc32`. Recommended when you already have a serial adapter
+  connected, which is always the case on B013.
+- **`dd` from the stock Linux shell** (below): fast, but needs network and the
+  padding step.
+
+### Why the image must be padded for `dd`
+
+Corrected (applies to every stock version): earlier versions of this guide
+wrote the unpadded image. The loss described below depends on the image size,
+not on the stock version; it was reported on stock B011 and reproduced on
+stock B013.
+
+Stock firmware has no `flashcp` or `flash_eraseall`, so the image is written
+with `dd` to `/dev/mtdblock4`. That block device caches one 64 KiB erase block
+at a time and writes it out when a write moves on to the next block. The last,
+partially written block apparently stays in the cache (`/usr` is still mounted
+from the same device) and is lost at reboot, so an image whose size is not a
+multiple of 64 KiB loses its tail: `v0.18.1` (4,988,928 bytes) lost its final 8 KiB, and the device booted
+with `Error -3 while decompressing!` and segfaults
+([#57](https://github.com/segator/wibox-media/issues/57)). The checksum of
+`/tmp/update.img` and even a read back through `/dev/mtdblock4` still look
+correct, because they come from the cache.
+
+Padding the image with `0xff` until it reaches past the next 64 KiB boundary
+makes `dd` push every block that contains image data to flash; only padding is
+left in the cache. Reading `/dev/mtd4` (the character device) shows what is
+really in flash.
+
+### Transfer and write
+
+On your computer, pad the image, note its size and checksums, and serve it:
 
 ```bash
-nc -l -p 8888 < wibox-media.img
+SIZE=$(wc -c < wibox-media.img)
+PADDED=$(( (SIZE / 65536 + 2) * 65536 ))
+cp wibox-media.img wibox-media-padded.img
+head -c $(( PADDED - SIZE )) /dev/zero | LC_ALL=C tr '\0' '\377' >> wibox-media-padded.img
+echo "${SIZE}"
+md5sum wibox-media.img wibox-media-padded.img    # macOS: md5
+nc -l -p 8888 < wibox-media-padded.img           # macOS/BSD nc: nc -l 8888
 ```
 
 On the WiBox shell:
 
 ```sh
 PC_IP=192.168.1.100
+SIZE=4988928   # byte size of the unpadded image, printed above
 nc "${PC_IP}" 8888 > /tmp/update.img
 md5sum /tmp/update.img
 dd if=/tmp/update.img of=/dev/mtdblock4 bs=4096
 sync
 fsync /dev/mtdblock4
+dd if=/dev/mtd4 bs=4096 count=$(( SIZE / 4096 )) | md5sum
 reboot
 ```
 
-Use the MD5 output to confirm the transferred file matches your computer before
-writing flash.
+Confirm that the MD5 of `/tmp/update.img` matches the padded file on your
+computer before writing flash, and that the `/dev/mtd4` read-back matches the
+MD5 of the unpadded image before rebooting. If the read-back does not match,
+expect a corrupted `/usr` on the next boot and continue with U-Boot recovery.
 
-If you are installing from a serial shell without network, transfer the image
-with your serial tooling or use the U-Boot method in [Recovery](recovery.md).
+If you are installing from a serial shell without network, use the U-Boot
+method in [Recovery](recovery.md#4-u-boot-recovery).
 
 ## 7. First Boot
 
 After the custom image boots:
 
 - SSH should be available through Dropbear.
-- The default password remains the device root password unless you bind a custom
-  `/mnt/mtd/passwd`.
+- The default password remains the device root password (`root` / `qv2008`)
+  unless you bind a custom `/mnt/mtd/passwd`. Change it as described in
+  [Default Credentials](credentials.md#change-the-root-password).
+- The serial console keeps auto-logging in as root.
 - `/mnt/mtd/sip_media.conf` is created from `/etc/sip_media.conf.default` if it
   does not already exist.
 - `wibox-media-daemon` starts under `app_watchdog.sh`.
