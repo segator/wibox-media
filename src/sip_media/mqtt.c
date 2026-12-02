@@ -1811,8 +1811,12 @@ void mqtt_publish_text_setting(const char* key, const char* value) {
     if (idx < 0) {
         return;
     }
-    snprintf(mqtt_text_setting_values[idx], sizeof(mqtt_text_setting_values[idx]), "%s",
-             value ? value : "");
+    /* The reconnect replay passes the stored buffer itself; copying a string
+     * onto itself with snprintf is undefined (glibc empties it). */
+    if (value != mqtt_text_setting_values[idx]) {
+        snprintf(mqtt_text_setting_values[idx], sizeof(mqtt_text_setting_values[idx]), "%s",
+                 value ? value : "");
+    }
     publish_suffix(mqtt_text_settings[idx].suffix, mqtt_text_setting_values[idx], 1);
 }
 

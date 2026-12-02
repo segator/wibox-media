@@ -16,7 +16,8 @@
 ## 3. Tests
 
 - [x] 3.1 `tests/video_osd_test.c`: state machine, UTF-8 (incl. a Portuguese
-      sample), truncation, unknown glyphs, rendering, driver with a stub backend,
+      sample), truncation, Home Assistant text validation, unknown glyphs,
+      rendering, driver with a stub backend,
       failure latch.
 - [x] 3.2 Orchestration: UART, street camera and hall camera reach the overlay;
       MQTT text callbacks.

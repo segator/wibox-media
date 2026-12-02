@@ -692,8 +692,10 @@ video_osd_text_idle=No call                   # Video Status Overlay Idle Text
 video_osd_text_connecting=Connecting camera…  # Video Status Overlay Connecting Text
 ```
 
-- Texts are UTF-8, at most 32 characters (longer texts are cut at a character
-  boundary). An empty text shows no band for that state. They are rendered at
+- Texts are UTF-8, at most 32 characters. A text set from Home Assistant is
+  trimmed and then rejected if it is longer, is not valid UTF-8 or contains
+  control characters; the previous text stays in use and is republished. In
+  `sip_media.conf`, longer texts are cut at a character boundary. An empty text shows no band for that state. They are rendered at
   runtime with a built-in 8x8 bitmap font (public-domain font8x8, scaled 2x)
   covering printable ASCII, Latin-1 (`á à â ã ç é ê í ó ô õ ú ü ñ`, uppercase,
   ...) and `…`; anything else is drawn as `?`. Another language only needs the two

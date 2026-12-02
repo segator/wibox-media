@@ -15,6 +15,14 @@ The daemon SHALL expose `Video Status Overlay` (switch),
 - THEN the daemon applies it to the running video worker
 - AND republishes the stored value as retained state
 
+#### Scenario: Invalid overlay text from Home Assistant
+
+- WHEN Home Assistant sets an overlay text that, after trimming surrounding
+  whitespace, is longer than 32 characters, is not valid UTF-8 or contains a
+  control character
+- THEN the daemon keeps the previous text
+- AND republishes the previous text as retained state
+
 ## MODIFIED Requirements
 
 ### Requirement: Home Assistant entity grouping

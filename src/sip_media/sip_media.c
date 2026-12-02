@@ -3288,9 +3288,15 @@ static void mqtt_set_text_setting_callback(const char* key, const char* value,
         printf("MQTT text setting %s ignored: unknown key\n", key);
         return;
     }
-    /* Both buffers are sizeof(app_config.video_osd_text_idle) bytes. */
-    video_osd_text_normalize(value ? value : "", target,
-                             sizeof(app_config.video_osd_text_idle));
+    /* Both buffers are sizeof(app_config.video_osd_text_idle) bytes. An
+     * invalid text keeps the previous value, which is republished so Home
+     * Assistant shows what is actually in use. */
+    if (video_osd_text_validate(value ? value : "", target, sizeof(app_config.video_osd_text_idle)) != 0) {
+        printf("MQTT %s rejected (invalid UTF-8, control character or more than %d "
+               "characters); keeping '%s'\n", key, VIDEO_OSD_TEXT_MAX_CHARS, target);
+        mqtt_publish_text_setting(key, target);
+        return;
+    }
     video_osd_set_text(overlay, target);
     printf("MQTT %s set to '%s'\n", key, target);
     mqtt_publish_text_setting(key, target);

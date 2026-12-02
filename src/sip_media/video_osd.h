@@ -80,6 +80,12 @@ int video_osd_utf8_decode(const char* text, uint32_t* out, int max_chars);
 /* Copy text, keeping at most VIDEO_OSD_TEXT_MAX_CHARS whole characters and
  * never splitting a UTF-8 sequence. */
 void video_osd_text_normalize(const char* in, char* out, size_t out_size);
+/* Strict check for a text received from Home Assistant: trims surrounding
+ * ASCII whitespace, then rejects invalid UTF-8, control characters and texts
+ * longer than VIDEO_OSD_TEXT_MAX_CHARS characters (or out_size bytes).
+ * Returns 0 and writes the trimmed text, or -1 and leaves out untouched.
+ * An empty result is valid (it means "no band"). */
+int video_osd_text_validate(const char* in, char* out, size_t out_size);
 /* Glyph rows for a code point, or the '?' glyph when unsupported. */
 const unsigned char* video_osd_glyph(uint32_t cp);
 

@@ -175,6 +175,42 @@ static void test_normalize(void) {
     video_osd_text_normalize("x", out, 0);
 }
 
+static void test_validate(void) {
+    char out[VIDEO_OSD_TEXT_MAX_BYTES];
+    char small[4];
+    char text[80];
+    int i;
+
+    strcpy(out, "old");
+    CHECK(video_osd_text_validate("  A ligar c\xC3\xA2mara\xE2\x80\xA6\t", out,
+                                  sizeof(out)) == 0);
+    CHECK(strcmp(out, "A ligar c\xC3\xA2mara\xE2\x80\xA6") == 0);
+    CHECK(video_osd_text_validate("   ", out, sizeof(out)) == 0);
+    CHECK(out[0] == '\0');
+
+    /* Rejections leave the output untouched. */
+    strcpy(out, "old");
+    CHECK(video_osd_text_validate("a\xFF" "b", out, sizeof(out)) == -1);
+    CHECK(video_osd_text_validate("a\xC3", out, sizeof(out)) == -1);
+    CHECK(video_osd_text_validate("a\xED\xA0\x80", out, sizeof(out)) == -1);
+    CHECK(video_osd_text_validate("a\x01" "b", out, sizeof(out)) == -1);
+    CHECK(video_osd_text_validate("a\xC2\x85" "b", out, sizeof(out)) == -1);
+    CHECK(video_osd_text_validate("a\x7F", out, sizeof(out)) == -1);
+    CHECK(video_osd_text_validate(NULL, out, sizeof(out)) == -1);
+    CHECK(video_osd_text_validate("x", NULL, 4) == -1);
+    CHECK(video_osd_text_validate("x", out, 0) == -1);
+    CHECK(video_osd_text_validate("abcd", small, sizeof(small)) == -1);
+    CHECK(strcmp(out, "old") == 0);
+
+    /* Exactly 32 characters pass (two-byte ones too); 33 are rejected. */
+    text[0] = '\0';
+    for (i = 0; i < VIDEO_OSD_TEXT_MAX_CHARS; i++) strcat(text, "\xC3\xA7");
+    CHECK(video_osd_text_validate(text, out, sizeof(out)) == 0);
+    CHECK(strlen(out) == 2 * VIDEO_OSD_TEXT_MAX_CHARS);
+    strcat(text, "x");
+    CHECK(video_osd_text_validate(text, out, sizeof(out)) == -1);
+}
+
 static void test_glyphs_and_render(void) {
     video_osd_bitmap_t bitmap;
     const unsigned char* question = video_osd_glyph('?');
@@ -405,6 +441,7 @@ int main(void) {
     test_state_machine();
     test_utf8();
     test_normalize();
+    test_validate();
     test_glyphs_and_render();
     test_driver_flow();
     test_driver_leftover_area();

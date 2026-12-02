@@ -263,6 +263,42 @@ void video_osd_text_normalize(const char* in, char* out, size_t out_size) {
     out[pos] = '\0';
 }
 
+static int is_ascii_space(unsigned char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+}
+
+int video_osd_text_validate(const char* in, char* out, size_t out_size) {
+    const unsigned char* start;
+    const unsigned char* end;
+    const unsigned char* s;
+    int chars = 0;
+    size_t len;
+
+    if (!in || !out || out_size == 0) return -1;
+    start = (const unsigned char*)in;
+    while (is_ascii_space(*start)) start++;
+    end = start + strlen((const char*)start);
+    while (end > start && is_ascii_space(end[-1])) end--;
+    len = (size_t)(end - start);
+    if (len >= out_size) return -1;
+
+    s = start;
+    while (s < end) {
+        uint32_t cp;
+        int used = utf8_next(s, &cp);
+
+        /* utf8_next stops at NUL only, so a sequence must also end before
+         * the trimmed end (it always does: trimmed bytes are ASCII). */
+        if (used == 0 || cp == 0xFFFD) return -1;
+        if (cp < 0x20 || (cp >= 0x7F && cp <= 0x9F)) return -1;
+        if (++chars > VIDEO_OSD_TEXT_MAX_CHARS) return -1;
+        s += used;
+    }
+    memcpy(out, start, len);
+    out[len] = '\0';
+    return 0;
+}
+
 const unsigned char* video_osd_glyph(uint32_t cp) {
     if (cp >= 0x20 && cp <= 0x7E) return video_osd_font_ascii[cp - 0x20];
     if (cp >= 0xA0 && cp <= 0xFF) return video_osd_font_latin1[cp - 0xA0];

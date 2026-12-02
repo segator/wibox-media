@@ -1659,7 +1659,8 @@ static void test_video_osd_line_hooks(void) {
     CHECK(osd_tick(&driver, 0) == VIDEO_OSD_OVERLAY_IDLE);
     app_config.video_secondary_enabled = 0;
 
-    /* Text entities: stored, truncated to 32 characters and echoed. */
+    /* Text entities: trimmed, validated, stored and echoed; an invalid text
+     * keeps (and republishes) the previous value. */
     mqtt_set_text_setting_callback("video_osd_text_idle", "Line idle", NULL);
     CHECK(strcmp(app_config.video_osd_text_idle, "Line idle") == 0);
     CHECK(strcmp(mqtt_text_setting_last, "video_osd_text_idle=Line idle") == 0);
@@ -1670,7 +1671,13 @@ static void test_video_osd_line_hooks(void) {
     memset(long_text, 'y', 40);
     long_text[40] = '\0';
     mqtt_set_text_setting_callback("video_osd_text_idle", long_text, NULL);
-    CHECK(strlen(app_config.video_osd_text_idle) == VIDEO_OSD_TEXT_MAX_CHARS);
+    CHECK(strcmp(app_config.video_osd_text_idle, "Line idle") == 0);
+    CHECK(strcmp(mqtt_text_setting_last, "video_osd_text_idle=Line idle") == 0);
+    mqtt_set_text_setting_callback("video_osd_text_idle", "bad \xFF", NULL);
+    CHECK(strcmp(app_config.video_osd_text_idle, "Line idle") == 0);
+    mqtt_set_text_setting_callback("video_osd_text_idle", "  Sem chamada \n", NULL);
+    CHECK(strcmp(app_config.video_osd_text_idle, "Sem chamada") == 0);
+    CHECK(strcmp(mqtt_text_setting_last, "video_osd_text_idle=Sem chamada") == 0);
     mqtt_set_text_setting_callback("video_osd_text_idle", NULL, NULL);
     CHECK(app_config.video_osd_text_idle[0] == '\0');
     mqtt_text_setting_last[0] = '\0';
