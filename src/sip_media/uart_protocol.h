@@ -17,7 +17,8 @@ typedef enum {
     UART_CODE_MCU_STATE_0,
     UART_CODE_MCU_STATE_1,
     UART_CODE_CMD_DOWN_LONG_1,
-    UART_CODE_CMD_DOWN_LONG_2
+    UART_CODE_CMD_DOWN_LONG_2,
+    UART_CODE_START_CALL_PANEL2
 } uart_code_t;
 
 typedef struct {

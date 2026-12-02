@@ -18,6 +18,10 @@ typedef struct {
     int video_idr_interval;
     int video_brc_mode;
     int video_rtsp_periodic_idr_ms;
+    // Secondary (hall) camera on intercom channel 2. Off by default;
+    // unverified on hardware (see docs/sip_media.md).
+    int video_secondary_enabled;
+    int video_secondary_max_ms;
     int ring_snapshot_delay_ms;
     int video_recording_enabled;
     char video_recording_path[256];
@@ -74,6 +78,16 @@ typedef struct {
  * @param config Pointer to configuration structure to fill
  * @return 0 on success, -1 on error
  */
+#define VIDEO_SECONDARY_MIN_MS 1000
+#define VIDEO_SECONDARY_MAX_MS 15000
+#define VIDEO_SECONDARY_DEFAULT_MS 5000
+
+/**
+ * Clamp the secondary-camera maximum duration to
+ * [VIDEO_SECONDARY_MIN_MS, VIDEO_SECONDARY_MAX_MS].
+ */
+int config_clamp_video_secondary_max_ms(int value_ms);
+
 int config_load(const char* config_file, wibox_config_t* config);
 
 /**

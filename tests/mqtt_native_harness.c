@@ -19,8 +19,20 @@ typedef struct {
     int simulate_ding_count;
     int simulate_handset_count;
     int sip_outgoing_enabled;
+    int secondary_count;
+    int secondary_last_ms;
     char outgoing_target[256];
 } harness_state_t;
+
+static void on_request_secondary_camera(int duration_ms, void* user_data) {
+    harness_state_t* state = (harness_state_t*)user_data;
+    state->secondary_count++;
+    state->secondary_last_ms = duration_ms;
+    /* Mirror the daemon: publish the resulting state. */
+    mqtt_publish_secondary_camera(1, "active");
+    printf("CALLBACK secondary_camera=%d duration_ms=%d\n",
+           state->secondary_count, duration_ms);
+}
 
 static void on_open_door(void* user_data) {
     harness_state_t* state = (harness_state_t*)user_data;
@@ -126,6 +138,7 @@ int main(void) {
     state.ring_snapshot_delay = -1;
     state.call_forward_value = -1;
     state.sip_outgoing_enabled = -1;
+    state.secondary_last_ms = -1;
 
     config_init_defaults(&config);
     if (config.audio_input_gain_percent != 35 ||
@@ -146,6 +159,7 @@ int main(void) {
     strcpy(config.mqtt_device_name, "WiBox Test");
     strcpy(config.mqtt_homeassistant_prefix, "homeassistant");
     config.firmware_update_enabled = 0;
+    config.video_secondary_enabled = 1;
 
     callbacks.open_door = on_open_door;
     callbacks.trigger_f1 = on_trigger_f1;
@@ -161,6 +175,7 @@ int main(void) {
     callbacks.set_outgoing_call_timeout = on_call_timeout;
     callbacks.set_ring_snapshot_delay = on_ring_snapshot_delay;
     callbacks.set_call_forward_enabled = on_call_forward_enabled;
+    callbacks.request_secondary_camera = on_request_secondary_camera;
 
     if (mqtt_init(&config, "127.0.0.1", &callbacks, &state) != 0) {
         return 2;
@@ -181,6 +196,7 @@ int main(void) {
                            state.simulate_ding_count != 1 ||
                            state.simulate_handset_count != 1 ||
                            state.sip_outgoing_enabled != 0 ||
+                           state.secondary_count != 2 ||
                            strcmp(state.outgoing_target, "sip:3000@example.test") != 0); i++) {
         usleep(100000);
     }
@@ -234,6 +250,7 @@ int main(void) {
         }
         unlink("/tmp/wibox-mqtt-test.jpg");
     }
+    mqtt_publish_secondary_camera(0, "refused:line_not_open");
     mqtt_publish_call_id(NULL);
     mqtt_publish_ringing(0);
     mqtt_publish_call_active(0);
@@ -241,6 +258,8 @@ int main(void) {
     mqtt_publish_video_active(0);
     mqtt_publish_media_state("idle");
     mqtt_stop();
+    printf("RESULT secondary=%d secondary_last_ms=%d\n",
+           state.secondary_count, state.secondary_last_ms);
     printf("RESULT open=%d f1=%d snapshot=%d video=%d rtsp=%d bitrate=%d timeout=%d ring_snapshot_delay=%d call_forward=%d reboot=%d ding=%d handset=%d sip_outgoing=%d target=%s\n",
            state.open_count, state.f1_count, state.snapshot_count,
            state.video_value, state.rtsp_value, state.video_bitrate, state.call_timeout,
@@ -253,5 +272,6 @@ int main(void) {
             state.call_forward_value == 0 && state.reboot_count == 1 &&
             state.simulate_ding_count == 1 && state.simulate_handset_count == 1 &&
             state.sip_outgoing_enabled == 0 &&
+            state.secondary_count == 2 && state.secondary_last_ms == 2500 &&
             strcmp(state.outgoing_target, "sip:3000@example.test") == 0) ? 0 : 1;
 }

@@ -74,7 +74,13 @@ def send_initial_commands(conn):
     conn.sendall(publish("wibox/test/call/timeout_seconds/set", "45", retain=True))
     conn.sendall(publish("wibox/test/snapshot/ring_delay_ms/set", "1500", retain=True))
     conn.sendall(publish("wibox/test/call_forward/enabled/set", "OFF", retain=True))
+    conn.sendall(publish("wibox/test/camera/secondary/set", "PRESS", retain=True))
     conn.sendall(publish("wibox/test/f1/trigger/set", "PRESS"))
+    conn.sendall(publish("wibox/test/camera/secondary/set", "PRESS"))
+    conn.sendall(publish("wibox/test/camera/secondary/set", "OFF"))
+    conn.sendall(publish("wibox/test/camera/secondary/set", "not-a-number"))
+    conn.sendall(publish("wibox/test/camera/secondary/set", "-5"))
+    conn.sendall(publish("wibox/test/camera/secondary/set", "2500"))
     conn.sendall(publish("wibox/test/snapshot/take/set", "PRESS"))
     conn.sendall(publish("wibox/test/door/open/set", "PRESS"))
     conn.sendall(publish("wibox/test/developer/simulate_ding/set", "PRESS"))
@@ -282,6 +288,31 @@ def main():
         return 1
     if not any(topic.endswith("_f1_function/config") for topic, _ in published):
         print("missing F1 function Home Assistant discovery publish", file=sys.stderr)
+        return 1
+    if not any(topic == "homeassistant/button/wibox_test_secondary_camera/config" and
+               '"name":"Show Hall Camera"' in payload and
+               '"command_topic":"wibox/test/camera/secondary/set"' in payload and
+               '"payload_press":"PRESS"' in payload
+               for topic, payload in published):
+        print("missing secondary camera button discovery publish", file=sys.stderr)
+        return 1
+    if ("wibox/test/camera/secondary", "OFF") not in published or \
+       ("wibox/test/camera/secondary/reason", "idle") not in published:
+        print("missing initial secondary camera state", file=sys.stderr)
+        return 1
+    if ("wibox/test/camera/secondary", "ON") not in published or \
+       ("wibox/test/camera/secondary/reason", "active") not in published:
+        print("missing active secondary camera state", file=sys.stderr)
+        return 1
+    if ("wibox/test/camera/secondary/reason", "refused:line_not_open") not in published:
+        print("missing secondary camera refusal reason", file=sys.stderr)
+        return 1
+    if "wibox/test/camera/secondary" not in retained_topics:
+        print("secondary camera state must be retained", file=sys.stderr)
+        return 1
+    if not any(topic.endswith("_uart_event/config") and "start_call_panel2" in payload
+               for topic, payload in published):
+        print("missing PANEL2 UART event type in discovery", file=sys.stderr)
         return 1
     if not any(topic.endswith("_take_snapshot/config") for topic, _ in published):
         print("missing snapshot button Home Assistant discovery publish", file=sys.stderr)

@@ -56,6 +56,8 @@ static int test_defaults_and_missing_file(void)
     CHECK_INT(config, video_enabled, 0);
     CHECK_INT(config, video_bitrate_kbps, 4096);
     CHECK_INT(config, ring_snapshot_delay_ms, 2000);
+    CHECK_INT(config, video_secondary_enabled, 0);
+    CHECK_INT(config, video_secondary_max_ms, 5000);
     CHECK_INT(config, rtsp_enabled, 0);
     CHECK_INT(config, mqtt_enabled, 1);
     CHECK_INT(config, firmware_update_enabled, 1);
@@ -89,6 +91,8 @@ static int test_all_supported_keys(void)
         "video_idr_interval=2\n"
         "video_brc_mode=1\n"
         "video_rtsp_periodic_idr_ms=1000\n"
+        "video_secondary_enabled=1\n"
+        "video_secondary_max_ms=7000\n"
         "ring_snapshot_delay_ms=1250\n"
         "video_recording_enabled=1\n"
         "video_recording_path=/tmp/test-recording.h264\n"
@@ -151,6 +155,8 @@ static int test_all_supported_keys(void)
     CHECK_INT(config, video_idr_interval, 2);
     CHECK_INT(config, video_brc_mode, 1);
     CHECK_INT(config, video_rtsp_periodic_idr_ms, 1000);
+    CHECK_INT(config, video_secondary_enabled, 1);
+    CHECK_INT(config, video_secondary_max_ms, 7000);
     CHECK_INT(config, ring_snapshot_delay_ms, 1250);
     CHECK_INT(config, video_recording_enabled, 1);
     CHECK_STR(config, video_recording_path, "/tmp/test-recording.h264");
@@ -207,11 +213,41 @@ static int test_parse_errors_and_repo_passthrough(void)
     return 0;
 }
 
+static int test_video_secondary_clamp(void)
+{
+    char low_path[] = "/tmp/wibox-config-secondary-low-XXXXXX";
+    char high_path[] = "/tmp/wibox-config-secondary-high-XXXXXX";
+    wibox_config_t config;
+
+    CHECK(config_clamp_video_secondary_max_ms(-5) == 1000);
+    CHECK(config_clamp_video_secondary_max_ms(0) == 1000);
+    CHECK(config_clamp_video_secondary_max_ms(999) == 1000);
+    CHECK(config_clamp_video_secondary_max_ms(1000) == 1000);
+    CHECK(config_clamp_video_secondary_max_ms(15000) == 15000);
+    CHECK(config_clamp_video_secondary_max_ms(15001) == 15000);
+
+    CHECK(write_config(low_path,
+                       "video_secondary_enabled=7\nvideo_secondary_max_ms=10\n") == 0);
+    CHECK(config_load(low_path, &config) == 0);
+    unlink(low_path);
+    CHECK_INT(config, video_secondary_enabled, 1);
+    CHECK_INT(config, video_secondary_max_ms, 1000);
+
+    CHECK(write_config(high_path,
+                       "video_secondary_enabled=0\nvideo_secondary_max_ms=60000\n") == 0);
+    CHECK(config_load(high_path, &config) == 0);
+    unlink(high_path);
+    CHECK_INT(config, video_secondary_enabled, 0);
+    CHECK_INT(config, video_secondary_max_ms, 15000);
+    return 0;
+}
+
 int main(void)
 {
     if (test_defaults_and_missing_file() != 0 ||
         test_all_supported_keys() != 0 ||
-        test_parse_errors_and_repo_passthrough() != 0) {
+        test_parse_errors_and_repo_passthrough() != 0 ||
+        test_video_secondary_clamp() != 0) {
         return 1;
     }
     printf("RESULT config_coverage PASS\n");

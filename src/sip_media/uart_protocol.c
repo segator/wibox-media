@@ -18,7 +18,9 @@ static const uart_code_def_t uart_codes[] = {
     {UART_CODE_MCU_STATE_0,     "MCU_STATE_0",     "mcu_state_0",     {0xFB, 0x16, 0x00, 0x21}},
     {UART_CODE_MCU_STATE_1,     "MCU_STATE_1",     "mcu_state_1",     {0xFB, 0x16, 0x01, 0x22}},
     {UART_CODE_CMD_DOWN_LONG_1, "CMD_DOWN_LONG_1", "cmd_down_long_1", {0xFB, 0x24, 0x01, 0x30}},
-    {UART_CODE_CMD_DOWN_LONG_2, "CMD_DOWN_LONG_2", "cmd_down_long_2", {0xFB, 0x24, 0x02, 0x31}}
+    {UART_CODE_CMD_DOWN_LONG_2, "CMD_DOWN_LONG_2", "cmd_down_long_2", {0xFB, 0x24, 0x02, 0x31}},
+    /* Possible MCU acknowledgement of the PANEL2 open command (unverified). */
+    {UART_CODE_START_CALL_PANEL2, "START_CALL_PANEL2", "start_call_panel2", {0xFB, 0x14, 0x11, 0x30}}
 };
 
 static int hex_nibble(char c)

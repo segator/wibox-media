@@ -1,4 +1,5 @@
 #include "runtime_config.h"
+#include "config.h"
 
 #include <ctype.h>
 #include <string.h>
@@ -78,6 +79,16 @@ int clamp_recording_max_seconds(int seconds)
     if (seconds <= 0) return 30;
     if (seconds > 30) return 30;
     return seconds;
+}
+
+int clamp_secondary_camera_duration_ms(int requested_ms, int max_ms)
+{
+    if (max_ms < VIDEO_SECONDARY_MIN_MS) max_ms = VIDEO_SECONDARY_MIN_MS;
+    if (max_ms > VIDEO_SECONDARY_MAX_MS) max_ms = VIDEO_SECONDARY_MAX_MS;
+    if (requested_ms <= 0) return max_ms;
+    if (requested_ms < VIDEO_SECONDARY_MIN_MS) return VIDEO_SECONDARY_MIN_MS;
+    if (requested_ms > max_ms) return max_ms;
+    return requested_ms;
 }
 
 int normalize_sip_target_uri(const char *input, char *out, size_t out_size)
