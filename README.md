@@ -28,6 +28,9 @@ This project builds on prior reverse engineering work:
   firmware patching, installation and recovery groundwork.
 - [`Conclusio/wibox-audio`](https://github.com/Conclusio/wibox-audio) for the
   tracing work and audio bridge that made the direct audio integration possible.
+- [`cmos486/wibox-media`](https://github.com/cmos486/wibox-media) for the RTSP
+  audio backchannel and go2rtc interop, a deep-review batch of fixes, VDS
+  address handling, audio health and the VDS bus and coexistence findings.
 
 ## Current Release
 
@@ -155,6 +158,12 @@ except where noted.
 | `sip_incoming_block_after_hangup_ms` (SIP Incoming Blocked After Hang-up) | `0` (off) | No-reanswer window: refuse new calls this long after the WiBox itself hung up (door unlock, panel, handset), e.g. `10000`. |
 | `hangup_on_door_unlock_delay_ms` (Call Hang Up Delay After Door Unlock) | `0` | With `hangup_on_door_unlock=1`, keep the call, and the visitor's video, this long after an MQTT unlock. |
 | `developer_simulated_ding_opens_panel` (Developer Simulated DING Opens Panel) | `0` | A simulated `DING` no longer sends `START_CALL`, so it does not occupy the building line. Set to `1` only on a bench. |
+| `rtsp_backchannel_enabled` (Video RTSP Audio Backchannel) | `1` | Offer the ONVIF two-way audio track (`trackID=2`) to clients that ask for it (go2rtc). It never opens the building line. |
+| `rtsp_backchannel_requires_line` (Video RTSP Backchannel Requires Open Line) | `1` | Play backchannel audio only while the line is already open (a call). A SIP call's audio always wins. |
+| `rtsp_intercom_line_enabled` (Video RTSP Viewers Open Intercom Line) | `0` | Opt-in: hold the building line while RTSP clients are connected. **While held, doorbell calls do not happen.** Keep it off with Scrypted or any 24/7 stream. |
+| `rtsp_intercom_line_max_seconds` (Video RTSP Intercom Line Max Hold) | `180` | Cap for the line hold above (0-3600 s). |
+| `audio_silence_recovery_enabled` (Audio Silence Recovery) | `1` | Restart the audio engine once when the capture stays digitally silent for 20 s with RTSP listeners. |
+| `audio_silence_reboot_enabled` (Audio Silence Reboot) | `0` | Also reboot after repeated silence; never during a call. |
 
 Other behaviour:
 
@@ -169,6 +178,12 @@ Other behaviour:
 
 Details: [Runtime](docs/sip_media.md#sip-peer-scoping). For the Apple Home
 setup see [HomeKit via Scrypted](docs/homekit_scrypted.md).
+
+Home Assistant also shows **Health** / **Health Detail** (audio capture) and the
+VDS address entities: **VDS Address**, **VDS Address Read**, **VDS Address
+Write Armed** and **VDS Address Write**. Writing the address needs the arm
+switch, which is not retained and lapses after 120 s. A wrong address silently
+stops doorbell calls; see [The VDS Bus](docs/vds-bus.md).
 
 ### Release Images and Install Checks
 
@@ -232,6 +247,9 @@ per call.
 - [Hardware Reference](docs/system.md): flash layout, boot notes and serial
   devices.
 - [UART Codes](docs/codes.md): known `/dev/ttySGK1` frames.
+- [The VDS Bus](docs/vds-bus.md): addressing, pairing and why the line must be
+  open for audio and video.
+- [Coexistence](docs/coexistence.md): sharing the bus with the original monitor.
 - [D1 Video Capture](docs/d1_video_capture.md): low-level H.264 capture notes.
 
 Reverse-engineering logs remain in `research/` for contributors; they are not

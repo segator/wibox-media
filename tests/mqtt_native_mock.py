@@ -85,6 +85,12 @@ def send_initial_commands(conn):
                          retain=True))
     conn.sendall(publish("wibox/test/developer/simulated_ding_opens_panel/set", "ON",
                          retain=True))
+    # cmos486-derived settings: table-driven, retained like the others.
+    conn.sendall(publish("wibox/test/rtsp/intercom_line_enabled/set", "ON", retain=True))
+    conn.sendall(publish("wibox/test/health/audio_silence_reboot/set", "ON", retain=True))
+    # A retained VDS write must never be replayed; a live one reaches the daemon.
+    conn.sendall(publish("wibox/test/vds/address/write/set", "7", retain=True))
+    conn.sendall(publish("wibox/test/vds/address/write/set", "8"))
     # Settings are replayed from retained messages, like the other HA settings.
     conn.sendall(publish("wibox/test/camera/secondary/max_ms/set", "7000", retain=True))
     conn.sendall(publish("wibox/test/camera/secondary/set", "PRESS", retain=True))
@@ -236,6 +242,29 @@ def main():
         if (topic, value) not in published:
             print(f"missing settings state publish {topic}={value}", file=sys.stderr)
             return 1
+    for topic, value in (("wibox/test/rtsp/intercom_line_enabled", "ON"),
+                         ("wibox/test/health/audio_silence_reboot", "ON"),
+                         ("wibox/test/health/state", "OK")):
+        if (topic, value) not in published:
+            print(f"missing setting state publish {topic}={value}", file=sys.stderr)
+            return 1
+    if "CALLBACK vds_address=8" not in proc.stdout or \
+            "CALLBACK vds_address=7" in proc.stdout:
+        print("VDS address write must ignore retained commands", file=sys.stderr)
+        return 1
+    for object_id in ("rtsp_intercom_line_enabled", "rtsp_intercom_line_max_seconds",
+                      "rtsp_backchannel_enabled", "rtsp_backchannel_requires_line",
+                      "audio_silence_recovery_enabled", "audio_silence_reboot_enabled",
+                      "vds_address", "vds_address_read", "vds_address_write",
+                      "vds_address_write_armed", "health", "health_detail"):
+        if not any(topic.endswith(f"_{object_id}/config") for topic, _ in published):
+            print(f"missing {object_id} Home Assistant discovery publish", file=sys.stderr)
+            return 1
+    for object_id in ("vds_address_write", "vds_address_write_armed"):
+        if not any(topic.endswith(f"_{object_id}/config") and '"retain":false' in payload
+                   for topic, payload in published):
+            print(f"{object_id} must not be retained", file=sys.stderr)
+            return 1
     for object_id in ("sip_allowed_peers", "sip_incoming_calls_enabled",
                       "sip_incoming_requires_ring", "sip_incoming_block_after_hangup",
                       "hangup_on_door_unlock_delay", "developer_simulated_ding_opens_panel"):
@@ -369,6 +398,15 @@ def main():
         "firmware_version": "diagnostic", "firmware_commit": "diagnostic",
         "firmware_build_timestamp": "diagnostic", "uart_event": "diagnostic",
         "call_event": "diagnostic",
+        "vds_address": "diagnostic", "vds_address_read": "config",
+        "vds_address_write_armed": "config", "vds_address_write": "config",
+        "health": "diagnostic", "health_detail": "diagnostic",
+        "rtsp_intercom_line_enabled": "config",
+        "rtsp_intercom_line_max_seconds": "config",
+        "rtsp_backchannel_enabled": "config",
+        "rtsp_backchannel_requires_line": "config",
+        "audio_silence_recovery_enabled": "config",
+        "audio_silence_reboot_enabled": "config",
     }
     discovered = {}
     for topic, payload in published:
@@ -389,7 +427,9 @@ def main():
                   f"expected {category!r}", file=sys.stderr)
             return 1
     if discovered["wibox_test_rtsp_enabled"].get("name") != "Video RTSP Enabled" or \
-       discovered["wibox_test_outgoing_call_target"].get("name") != "SIP Outgoing Call Target":
+       discovered["wibox_test_outgoing_call_target"].get("name") != "SIP Outgoing Call Target" or \
+       discovered["wibox_test_vds_address_read"].get("name") != "VDS Address Read" or \
+       discovered["wibox_test_rtsp_backchannel_enabled"].get("name") != "Video RTSP Audio Backchannel":
         print("entity names not regrouped by prefix", file=sys.stderr)
         return 1
     if not any(topic == "homeassistant/switch/wibox_test_secondary_camera_enabled/config" and

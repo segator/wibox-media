@@ -50,9 +50,12 @@ when enabled, firmware-update entities.
 Discovery SHALL leave only everyday actions (Open Door, F1 Function, Take
 Snapshot, Show Hall Camera) and live state (Media State, Door Unlocked,
 Snapshot) without an `entity_category`. Settings, developer tools, reboot and
-firmware-update actions SHALL use `entity_category: config`; firmware metadata,
-WiFi RSSI, Call ID and the UART/call event entities SHALL use
-`entity_category: diagnostic`. Renames SHALL keep `unique_id` and topics
+firmware-update actions, the VDS address read/arm/write controls and the RTSP
+line/backchannel and audio-silence settings SHALL use `entity_category: config`;
+firmware metadata, WiFi RSSI, Health, Health Detail, the VDS Address read-back
+sensor, Call ID and the UART/call event entities SHALL use
+`entity_category: diagnostic`, because Home Assistant does not accept `config`
+on sensors. Renames SHALL keep `unique_id` and topics
 unchanged.
 
 #### Scenario: Device page is grouped

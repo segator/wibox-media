@@ -1,4 +1,5 @@
 #include "rtsp_stream.h"
+#include "audio_hw.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -27,6 +28,13 @@
 #define RTSP_RX_BUFFER_MAX 4096
 #define RTP_PACKET_MAX 2048
 #define DEFAULT_RTSP_PORT 8554
+/* Accepted-socket timeouts so a stuck/idle peer cannot block the server: recv
+ * wakes the worker periodically, send bounds how long a broadcast can stall. */
+#define RTSP_CLIENT_RCVTIMEO_SEC 5
+#define RTSP_CLIENT_SNDTIMEO_SEC 2
+/* A client that never reaches PLAY is dropped after this many recv timeouts so
+ * two silent connections cannot permanently hold both slots. */
+#define RTSP_HANDSHAKE_MAX_TIMEOUTS 3
 
 typedef struct {
     int fd;
@@ -36,6 +44,9 @@ typedef struct {
     int has_audio;
     int video_channel;
     int audio_channel;
+    int has_backchannel;
+    int backchannel_channel;
+    int thread_running;   /* slot owned by a live worker; block reuse until it exits */
     unsigned int session_id;
     pthread_t thread;
     pthread_mutex_t send_mutex;
@@ -62,6 +73,15 @@ static void *client_callback_user_data = NULL;
 static int last_video_client_count = -1;
 static int last_audio_client_count = -1;
 
+static void bc_playout_start(void);
+static void bc_playout_stop(void);
+
+/* Backchannel policy, set by the daemon (see rtsp_stream.h). */
+static volatile int rtsp_backchannel_enabled = 1;
+static rtsp_stream_backchannel_gate_t bc_gate = NULL;
+static void *bc_gate_user_data = NULL;
+static unsigned long bc_gated_frames = 0;
+
 static int count_video_clients_locked(void)
 {
     int i;
@@ -81,7 +101,8 @@ static int count_audio_clients_locked(void)
     int count = 0;
 
     for (i = 0; i < MAX_RTSP_CLIENTS; i++) {
-        if (clients[i].active && clients[i].playing && clients[i].has_audio) {
+        if (clients[i].active && clients[i].playing &&
+            (clients[i].has_audio || clients[i].has_backchannel)) {
             count++;
         }
     }
@@ -114,6 +135,10 @@ static void notify_client_count(void)
     }
 }
 
+/* Mark a client inactive and wake its worker via shutdown(), but do NOT close()
+ * the fd here. The owning worker thread closes its own fd on exit (see
+ * client_thread_func), so the fd number cannot be recycled by accept() while
+ * that thread might still recv()/send() on it. Idempotent. */
 static void close_client_locked(int idx)
 {
     if (idx < 0 || idx >= MAX_RTSP_CLIENTS) {
@@ -121,13 +146,12 @@ static void close_client_locked(int idx)
     }
     if (clients[idx].fd >= 0) {
         shutdown(clients[idx].fd, SHUT_RDWR);
-        close(clients[idx].fd);
-        clients[idx].fd = -1;
     }
     clients[idx].active = 0;
     clients[idx].playing = 0;
     clients[idx].has_video = 0;
     clients[idx].has_audio = 0;
+    clients[idx].has_backchannel = 0;
 }
 
 static ssize_t send_locked(rtsp_client_t *client, const void *buf, size_t len)
@@ -404,11 +428,24 @@ static void handle_options(rtsp_client_t *client, int cseq)
                      NULL, NULL);
 }
 
-static void handle_describe(rtsp_client_t *client, int cseq)
+static void handle_describe(rtsp_client_t *client, int cseq, const char *req)
 {
     char extra[512];
     char video_sdp[512] = "";
-    char sdp[1536];
+    char backchannel_sdp[256] = "";
+    char sdp[1792];
+    /* Advertise the sendonly audio backchannel track only to clients that want
+     * it: those sending an ONVIF "...backchannel" Require header, or go2rtc
+     * (matched by its User-Agent, since it may issue a discovery DESCRIBE before
+     * the header). Plain RTSP clients (VLC, ffmpeg, the HA generic camera) choke
+     * on the extra sendonly track and render nothing, so they must get a clean
+     * video+audio stream. */
+    int req_has_backchannel = (req && find_case_substr(req, "backchannel") != NULL);
+    int req_is_go2rtc = (req && find_case_substr(req, "go2rtc") != NULL);
+    int want_backchannel = rtsp_backchannel_enabled &&
+                           (req_has_backchannel || req_is_go2rtc);
+    printf("rtsp: DESCRIBE backchannel req_hdr=%d advertise=%d\n",
+           req_has_backchannel, want_backchannel);
 
     snprintf(extra, sizeof(extra),
              "Content-Base: rtsp://%s:%d/live/\r\n",
@@ -423,6 +460,16 @@ static void handle_describe(rtsp_client_t *client, int cseq)
                  rtsp_h264_profile_level_id);
     }
 
+    /* ONVIF-style audio backchannel: lets a client (e.g. go2rtc) send PCMA
+     * audio to the WiBox for two-way talk. Only advertised when requested. */
+    if (want_backchannel) {
+        snprintf(backchannel_sdp, sizeof(backchannel_sdp),
+                 "m=audio 0 RTP/AVP 8\r\n"
+                 "a=rtpmap:8 PCMA/8000\r\n"
+                 "a=sendonly\r\n"
+                 "a=control:trackID=2\r\n");
+    }
+
     snprintf(sdp, sizeof(sdp),
              "v=0\r\n"
              "o=- 0 0 IN IP4 %s\r\n"
@@ -433,8 +480,9 @@ static void handle_describe(rtsp_client_t *client, int cseq)
              "%s"
              "m=audio 0 RTP/AVP 8\r\n"
              "a=rtpmap:8 PCMA/8000\r\n"
-             "a=control:trackID=1\r\n",
-             rtsp_local_ip, video_sdp);
+             "a=control:trackID=1\r\n"
+             "%s",
+             rtsp_local_ip, video_sdp, backchannel_sdp);
 
     rtsp_send_simple(client, cseq, 200, "OK", extra, sdp, "application/sdp");
 }
@@ -442,17 +490,43 @@ static void handle_describe(rtsp_client_t *client, int cseq)
 static void handle_setup(rtsp_client_t *client, int cseq, const char *req,
                          const char *uri)
 {
-    int is_audio = strstr(uri, "trackID=1") != NULL;
-    int is_video = strstr(uri, "trackID=0") != NULL || !is_audio;
-    int rtp_channel = parse_interleaved_channel(req, is_audio ? 2 : 0);
+    int is_backchannel = strstr(uri, "trackID=2") != NULL;
+    int is_audio = !is_backchannel && strstr(uri, "trackID=1") != NULL;
+    int is_video = !is_backchannel && !is_audio &&
+                   (strstr(uri, "trackID=0") != NULL || 1);
+    int rtp_channel = parse_interleaved_channel(req,
+                          is_backchannel ? 4 : (is_audio ? 2 : 0));
+    const char *transport = find_header(req, "Transport");
     char extra[512];
 
-    if (is_video && !rtsp_video_enabled) {
+    if ((is_video && !rtsp_video_enabled) ||
+        (is_backchannel && !rtsp_backchannel_enabled)) {
         rtsp_send_simple(client, cseq, 404, "Not Found", NULL, NULL, NULL);
         return;
     }
 
-    if (is_audio) {
+    /* This server only delivers RTP over the RTSP TCP connection (interleaved).
+     * A client that requests plain UDP (client_port, no interleaved/TCP) — VLC
+     * does this by default — would otherwise get an interleaved response it did
+     * not ask for and fail to demux the stream (data arrives but nothing
+     * decodes). Reply 461 so the client falls back to TCP interleaved on its
+     * next SETUP, per RFC 2326, instead of silently rendering nothing. */
+    if (transport &&
+        find_case_substr(transport, "client_port") != NULL &&
+        find_case_substr(transport, "interleaved") == NULL &&
+        find_case_substr(transport, "/TCP") == NULL) {
+        printf("rtsp: SETUP session=%08x UDP transport unsupported -> 461 "
+               "(client should retry over TCP)\n", client->session_id);
+        rtsp_send_simple(client, cseq, 461, "Unsupported Transport",
+                         NULL, NULL, NULL);
+        return;
+    }
+
+    if (is_backchannel) {
+        client->has_backchannel = 1;
+        client->backchannel_channel = rtp_channel;
+        bc_playout_start();
+    } else if (is_audio) {
         client->has_audio = 1;
         client->audio_channel = rtp_channel;
     } else if (is_video) {
@@ -461,7 +535,9 @@ static void handle_setup(rtsp_client_t *client, int cseq, const char *req,
     }
 
     printf("rtsp: SETUP session=%08x uri=%s media=%s channel=%d\n",
-           client->session_id, uri, is_audio ? "audio" : "video", rtp_channel);
+           client->session_id, uri,
+           is_backchannel ? "backchannel" : (is_audio ? "audio" : "video"),
+           rtp_channel);
 
     snprintf(extra, sizeof(extra),
              "Session: %08x\r\n"
@@ -496,6 +572,230 @@ static void handle_pause(rtsp_client_t *client, int cseq)
     notify_client_count();
 }
 
+/*
+ * Backchannel playout.
+ *
+ * The AO write is blocking: it paces itself at real time. Feeding it straight
+ * from the socket thread therefore couples playback to network arrival, and any
+ * late packet becomes an audible gap - the chopping heard on the outdoor panel.
+ * WebRTC delivers in bursts with jitter by nature, so the two have to be
+ * decoupled: the socket thread only drops audio into a ring, and a dedicated
+ * thread drains it into the AO at the AO's own pace.
+ *
+ * Playback waits for BC_PREBUFFER_BYTES before starting so there is something to
+ * absorb jitter with, and stops again if the ring runs dry, rather than emitting
+ * fragments. The ring is deliberately small: this is a doorbell, and stale audio
+ * is worse than dropped audio.
+ */
+#define BC_RING_BYTES      16000   /* 2 s of PCMA at 8 kHz */
+#define BC_PREBUFFER_BYTES  1600   /* 200 ms before playback starts */
+
+static pthread_mutex_t bc_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t bc_cond = PTHREAD_COND_INITIALIZER;
+static unsigned char bc_ring[BC_RING_BYTES];
+static size_t bc_head = 0;      /* write position */
+static size_t bc_tail = 0;      /* read position */
+static size_t bc_fill = 0;      /* bytes available */
+static int bc_thread_running = 0;
+static pthread_t bc_thread;
+static unsigned long bc_overruns = 0;
+static unsigned long bc_underruns = 0;
+
+static void bc_ring_push(const unsigned char *data, size_t len)
+{
+    size_t i;
+
+    pthread_mutex_lock(&bc_mutex);
+    for (i = 0; i < len; i++) {
+        if (bc_fill == sizeof(bc_ring)) {
+            /* Overrun: drop the oldest byte. Better a brief skip than a growing
+             * delay between what is said and what the visitor hears. */
+            bc_tail = (bc_tail + 1) % sizeof(bc_ring);
+            bc_fill--;
+            bc_overruns++;
+        }
+        bc_ring[bc_head] = data[i];
+        bc_head = (bc_head + 1) % sizeof(bc_ring);
+        bc_fill++;
+    }
+    pthread_cond_signal(&bc_cond);
+    pthread_mutex_unlock(&bc_mutex);
+}
+
+static void *bc_playout_thread(void *arg)
+{
+    unsigned char frame[512];
+    int ao_ok = 1;
+    int playing = 0;
+    unsigned long long probe = 0;
+    long long next_us = 0;
+    struct timespec start;
+
+    (void)arg;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    next_us = (long long)start.tv_sec * 1000000LL + start.tv_nsec / 1000LL;
+    while (1) {
+        size_t ao_frame = (size_t)audio_hw_frame_size();
+        size_t i;
+
+        if (ao_frame == 0 || ao_frame > sizeof(frame)) {
+            ao_frame = 160;
+        }
+
+        pthread_mutex_lock(&bc_mutex);
+        while (bc_thread_running &&
+               (playing ? bc_fill < ao_frame : bc_fill < BC_PREBUFFER_BYTES)) {
+            if (playing && bc_fill < ao_frame) {
+                playing = 0;          /* ran dry: re-buffer before resuming */
+                bc_underruns++;
+                next_us = 0;          /* restart the clock when playback resumes */
+            }
+            pthread_cond_wait(&bc_cond, &bc_mutex);
+        }
+        if (!bc_thread_running) {
+            pthread_mutex_unlock(&bc_mutex);
+            break;
+        }
+        if (!playing) {
+            struct timespec resume;
+
+            clock_gettime(CLOCK_MONOTONIC, &resume);
+            next_us = (long long)resume.tv_sec * 1000000LL + resume.tv_nsec / 1000LL;
+        }
+        playing = 1;
+        for (i = 0; i < ao_frame; i++) {
+            frame[i] = bc_ring[bc_tail];
+            bc_tail = (bc_tail + 1) % sizeof(bc_ring);
+        }
+        bc_fill -= ao_frame;
+        pthread_mutex_unlock(&bc_mutex);
+
+        /* The daemon decides whether the speaker may play client audio right
+         * now (open line, no SIP call owning the AO). A gated frame is
+         * dropped but still paced, so playback resumes in real time. This
+         * never opens the building line. */
+        if (bc_gate && !bc_gate(bc_gate_user_data)) {
+            if ((bc_gated_frames++ % 250UL) == 0UL) {
+                printf("rtsp: backchannel audio gated (frames=%lu)\n",
+                       bc_gated_frames);
+            }
+        } else if (ao_ok || (++probe % 250ULL) == 0ULL) {
+            /* Throttle a failing AO (no speaker on a bench) so it stops
+             * hammering the shared audio subsystem, re-probing now and then. */
+            ao_ok = (audio_hw_send_frame(frame, ao_frame) == 0);
+        }
+
+        /*
+         * Pace the playout ourselves. The AO write does not block for the
+         * duration of the frame - measured: draining as fast as the loop runs
+         * emptied a 200 ms buffer over a hundred times in half a minute, which
+         * is the chopping heard on the panel. One frame is ao_frame samples at
+         * 8 kHz, so 125 us per sample; sleep until that deadline rather than a
+         * fixed delay, so a slow write shortens the next wait instead of
+         * accumulating drift.
+         */
+        {
+            struct timespec now;
+            long long wait_us;
+
+            next_us += (long long)ao_frame * 125LL;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            wait_us = next_us - ((long long)now.tv_sec * 1000000LL +
+                                 now.tv_nsec / 1000LL);
+            if (wait_us > 0) {
+                usleep((unsigned int)wait_us);
+            } else if (wait_us < -200000LL) {
+                /* Fell far behind (a stall elsewhere): resynchronise instead of
+                 * trying to catch up by racing. */
+                clock_gettime(CLOCK_MONOTONIC, &now);
+                next_us = (long long)now.tv_sec * 1000000LL + now.tv_nsec / 1000LL;
+            }
+        }
+    }
+    return NULL;
+}
+
+static void bc_playout_start(void)
+{
+    pthread_mutex_lock(&bc_mutex);
+    if (bc_thread_running) {
+        pthread_mutex_unlock(&bc_mutex);
+        return;
+    }
+    bc_head = bc_tail = bc_fill = 0;
+    bc_thread_running = 1;
+    pthread_mutex_unlock(&bc_mutex);
+
+    if (pthread_create(&bc_thread, NULL, bc_playout_thread, NULL) != 0) {
+        pthread_mutex_lock(&bc_mutex);
+        bc_thread_running = 0;
+        pthread_mutex_unlock(&bc_mutex);
+        printf("rtsp: failed to start backchannel playout thread\n");
+        return;
+    }
+    printf("rtsp: backchannel playout thread started\n");
+}
+
+static void bc_playout_stop(void)
+{
+    pthread_t thread;
+
+    pthread_mutex_lock(&bc_mutex);
+    if (!bc_thread_running) {
+        pthread_mutex_unlock(&bc_mutex);
+        return;
+    }
+    bc_thread_running = 0;
+    thread = bc_thread;
+    pthread_cond_broadcast(&bc_cond);
+    pthread_mutex_unlock(&bc_mutex);
+
+    pthread_join(thread, NULL);
+    printf("rtsp: backchannel playout stopped (overruns=%lu underruns=%lu "
+           "gated=%lu)\n", bc_overruns, bc_underruns, bc_gated_frames);
+    bc_overruns = 0;
+    bc_underruns = 0;
+    bc_gated_frames = 0;
+}
+
+/* G.711 A-law -> linear, for the backchannel level probe below. */
+static int alaw_to_linear(unsigned char a)
+{
+    int magnitude;
+    int segment;
+
+    a ^= 0x55;
+    magnitude = (a & 0x0f) << 4;
+    segment = (a & 0x70) >> 4;
+    if (segment == 0) {
+        magnitude += 8;
+    } else if (segment == 1) {
+        magnitude += 0x108;
+    } else {
+        magnitude = (magnitude + 0x108) << (segment - 1);
+    }
+    return (a & 0x80) ? magnitude : -magnitude;
+}
+
+/* Peak absolute sample of an A-law payload (0..32767). */
+static int alaw_peak_level(const unsigned char *payload, size_t len)
+{
+    int peak = 0;
+    size_t i;
+
+    for (i = 0; i < len; i++) {
+        int sample = alaw_to_linear(payload[i]);
+
+        if (sample < 0) {
+            sample = -sample;
+        }
+        if (sample > peak) {
+            peak = sample;
+        }
+    }
+    return peak;
+}
+
 static const char *find_rtsp_header_end(const char *buf, size_t len)
 {
     size_t i;
@@ -525,9 +825,11 @@ static void consume_rx_bytes(char *rxbuf, size_t *rxlen, size_t consumed)
     *rxlen -= consumed;
 }
 
-static int read_rtsp_request(int fd, char *buf, size_t size,
+static int read_rtsp_request(rtsp_client_t *client, int fd, char *buf, size_t size,
                              char *rxbuf, size_t *rxlen)
 {
+    int idle_timeouts = 0;
+
     if (!buf || size == 0 || !rxbuf || !rxlen) {
         return -1;
     }
@@ -540,10 +842,75 @@ static int read_rtsp_request(int fd, char *buf, size_t size,
         }
 
         if (*rxlen >= 4 && rxbuf[0] == '$') {
+            unsigned int ch = (unsigned int)(unsigned char)rxbuf[1];
             size_t payload_len = ((size_t)(unsigned char)rxbuf[2] << 8) |
                                  (size_t)(unsigned char)rxbuf[3];
             size_t frame_len = 4U + payload_len;
             if (*rxlen >= frame_len) {
+                /* Audio backchannel: incoming RTP (PCMA) from the client is
+                 * decoded and played out the WiBox speaker for two-way talk. */
+                if (client && client->has_backchannel &&
+                    (int)ch == client->backchannel_channel && payload_len >= 12) {
+                    const unsigned char *rtp = (const unsigned char *)(rxbuf + 4);
+                    size_t hdr = 12U + (size_t)(rtp[0] & 0x0F) * 4U;
+                    size_t audio_len;
+                    /* WebRTC sources (go2rtc forwards the browser's audio) set
+                     * the RTP extension bit (X) and sometimes padding (P). The
+                     * old parser only skipped the CSRC list, so the PCMA payload
+                     * offset/length came out wrong and the AO driver rejected
+                     * every frame with -2001 ("length of frame is invalid"),
+                     * breaking two-way audio. Skip the extension header (4 bytes
+                     * + length words) and strip trailing padding. */
+                    if ((rtp[0] & 0x10) && payload_len >= hdr + 4U) {
+                        size_t ext_words = ((size_t)rtp[hdr + 2] << 8) |
+                                           (size_t)rtp[hdr + 3];
+                        hdr += 4U + ext_words * 4U;
+                    }
+                    if (payload_len > hdr) {
+                        audio_len = payload_len - hdr;
+                        if ((rtp[0] & 0x20) && audio_len > 0) {
+                            size_t pad = (size_t)rtp[payload_len - 1];
+                            audio_len = (pad <= audio_len) ? audio_len - pad : 0;
+                        }
+                        if (audio_len == 0) {
+                            consume_rx_bytes(rxbuf, rxlen, frame_len);
+                            continue;
+                        }
+                        /* Throttle: if the audio output is unavailable (e.g. no
+                         * intercom hardware on the bench), stop hammering the
+                         * GADI subsystem - it destabilizes the shared audio/video
+                         * hardware and floods the log. Re-probe occasionally so it
+                         * recovers automatically once the speaker works. */
+                        /* go2rtc/WebRTC delivers large PCMA chunks (observed
+                         * 1024 bytes) while the AO accepts only exactly
+                         * frame_size samples, so the ring also does the
+                         * reframing: bytes in, fixed frames out. */
+                        static unsigned int bc_pkt = 0;
+                        size_t ao_frame = (size_t)audio_hw_frame_size();
+
+                        bc_pkt++;
+                        if (ao_frame == 0) {
+                            ao_frame = 160;
+                        }
+                        if (bc_pkt == 1U || (bc_pkt % 250U == 0U)) {
+                            /* Peak level of what the client is actually sending.
+                             * A muted or misrouted browser microphone still
+                             * produces a steady packet flow, just of silence, so
+                             * the packet count alone cannot tell "talking" from
+                             * "sending nothing". peak~0 means silence arrived. */
+                            printf("rtsp: backchannel audio pkt=%u payload=%zu "
+                                   "audio_len=%zu ext=%d pad=%d ao_frame=%zu "
+                                   "peak=%d\n",
+                                   bc_pkt, payload_len, audio_len,
+                                   (rtp[0] & 0x10) ? 1 : 0,
+                                   (rtp[0] & 0x20) ? 1 : 0, ao_frame,
+                                   alaw_peak_level(rtp + hdr, audio_len));
+                        }
+                        /* Hand off and get straight back to reading the
+                         * socket. The playout thread owns the AO from here. */
+                        bc_ring_push(rtp + hdr, audio_len);
+                    }
+                }
                 consume_rx_bytes(rxbuf, rxlen, frame_len);
                 continue;
             }
@@ -570,9 +937,23 @@ static int read_rtsp_request(int fd, char *buf, size_t size,
                               RTSP_RX_BUFFER_MAX - *rxlen, 0);
             if (rd > 0) {
                 *rxlen += (size_t)rd;
+                idle_timeouts = 0;
                 continue;
             }
             if (rd < 0 && errno == EINTR) {
+                continue;
+            }
+            if (rd < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                /* SO_RCVTIMEO fired. A client that reached PLAY only receives
+                 * interleaved RTP and legitimately sends nothing, so keep it.
+                 * A pre-PLAY client that stays silent is dropped after a bounded
+                 * number of timeouts so it cannot hold a slot indefinitely. */
+                if (client && client->playing) {
+                    continue;
+                }
+                if (++idle_timeouts >= RTSP_HANDSHAKE_MAX_TIMEOUTS) {
+                    return -1;
+                }
                 continue;
             }
             return -1;
@@ -596,7 +977,7 @@ static void *client_thread_func(void *arg)
         char uri[512] = {0};
         int cseq;
 
-        if (read_rtsp_request(client->fd, req, sizeof(req), rxbuf, &rxlen) <= 0) {
+        if (read_rtsp_request(client, client->fd, req, sizeof(req), rxbuf, &rxlen) <= 0) {
             break;
         }
 
@@ -617,7 +998,7 @@ static void *client_thread_func(void *arg)
             handle_options(client, cseq);
         } else if (strcasecmp(method, "DESCRIBE") == 0) {
             printf("rtsp: DESCRIBE session=%08x uri=%s\n", client->session_id, uri);
-            handle_describe(client, cseq);
+            handle_describe(client, cseq, req);
         } else if (strcasecmp(method, "SETUP") == 0) {
             handle_setup(client, cseq, req, uri);
         } else if (strcasecmp(method, "PLAY") == 0) {
@@ -638,7 +1019,30 @@ static void *client_thread_func(void *arg)
 
     pthread_mutex_lock(&clients_mutex);
     close_client_locked(idx);
-    pthread_mutex_unlock(&clients_mutex);
+    /* This worker is the sole closer of its fd. send_mutex guards against any
+     * in-flight send() on the same fd before it is closed. */
+    if (clients[idx].fd >= 0) {
+        pthread_mutex_lock(&clients[idx].send_mutex);
+        close(clients[idx].fd);
+        clients[idx].fd = -1;
+        pthread_mutex_unlock(&clients[idx].send_mutex);
+    }
+    clients[idx].thread_running = 0;
+    {
+        int others = 0;
+        int i;
+
+        for (i = 0; i < MAX_RTSP_CLIENTS; i++) {
+            if (i != idx && clients[i].active && clients[i].has_backchannel) {
+                others = 1;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&clients_mutex);
+        if (!others) {
+            bc_playout_stop();
+        }
+    }
     notify_client_count();
     printf("rtsp: client disconnected slot=%d\n", idx);
     return NULL;
@@ -650,14 +1054,19 @@ static int allocate_client(int fd)
 
     pthread_mutex_lock(&clients_mutex);
     for (i = 0; i < MAX_RTSP_CLIENTS; i++) {
-        if (!clients[i].active) {
+        /* thread_running guards against reusing a slot whose previous worker has
+         * been marked inactive but has not exited yet (and may still touch fd). */
+        if (!clients[i].active && !clients[i].thread_running) {
             clients[i].fd = fd;
             clients[i].active = 1;
             clients[i].playing = 0;
             clients[i].has_video = 0;
             clients[i].has_audio = 0;
+            clients[i].has_backchannel = 0;
             clients[i].video_channel = 0;
             clients[i].audio_channel = 2;
+            clients[i].backchannel_channel = 4;
+            clients[i].thread_running = 1;
             clients[i].session_id = (unsigned int)time(NULL) ^ (unsigned int)getpid() ^ (unsigned int)i;
             pthread_mutex_unlock(&clients_mutex);
             return i;
@@ -720,6 +1129,13 @@ static void *listener_thread_func(void *arg)
             continue;
         }
 
+        {
+            struct timeval rcv = { RTSP_CLIENT_RCVTIMEO_SEC, 0 };
+            struct timeval snd = { RTSP_CLIENT_SNDTIMEO_SEC, 0 };
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcv, sizeof(rcv));
+            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &snd, sizeof(snd));
+        }
+
         idx = allocate_client(fd);
         if (idx < 0) {
             close(fd);
@@ -727,8 +1143,15 @@ static void *listener_thread_func(void *arg)
         }
         if (pthread_create(&clients[idx].thread, NULL, client_thread_func,
                            (void *)(intptr_t)idx) != 0) {
+            /* No worker will run for this slot, so close the fd here and release
+             * the slot (thread_running was set optimistically by allocate_client). */
             pthread_mutex_lock(&clients_mutex);
             close_client_locked(idx);
+            if (clients[idx].fd >= 0) {
+                close(clients[idx].fd);
+                clients[idx].fd = -1;
+            }
+            clients[idx].thread_running = 0;
             pthread_mutex_unlock(&clients_mutex);
             continue;
         }
@@ -933,6 +1356,22 @@ void rtsp_stream_stop(void)
     last_audio_client_count = -1;
     pthread_mutex_unlock(&clients_mutex);
 
+    /* Detached worker threads close their own fds on exit; give them a bounded
+     * window to observe the shutdown so sockets are not leaked past stop. */
+    {
+        int w;
+        for (w = 0; w < 200; w++) {
+            int busy = 0;
+            pthread_mutex_lock(&clients_mutex);
+            for (i = 0; i < MAX_RTSP_CLIENTS; i++) {
+                if (clients[i].thread_running) busy = 1;
+            }
+            pthread_mutex_unlock(&clients_mutex);
+            if (!busy) break;
+            usleep(10000);
+        }
+    }
+
     pthread_join(listener_thread, NULL);
     pthread_join(video_reader_thread, NULL);
 }
@@ -1040,4 +1479,16 @@ void rtsp_stream_send_audio_rtp(const unsigned char *rtp_packet, size_t len)
     if (closed) {
         notify_client_count();
     }
+}
+
+void rtsp_stream_set_backchannel_enabled(int enabled)
+{
+    rtsp_backchannel_enabled = enabled ? 1 : 0;
+}
+
+void rtsp_stream_set_backchannel_gate(rtsp_stream_backchannel_gate_t gate,
+                                      void *user_data)
+{
+    bc_gate_user_data = user_data;
+    bc_gate = gate;
 }

@@ -50,6 +50,15 @@ static int intercom_log[64];
 static int intercom_log_len;
 static pthread_mutex_t intercom_record_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int mqtt_secondary_state;
+static int mqtt_vds_armed_state = -1;
+static char mqtt_last_int_setting_key[64];
+static int mqtt_last_int_setting_value = -1;
+static int mqtt_health_state = -1;
+static char mqtt_health_detail[96];
+static int rtsp_backchannel_enabled_state = -1;
+static rtsp_stream_backchannel_gate_t rtsp_backchannel_gate_fn;
+static unsigned char vds_frames[16][2];
+static int vds_frame_count;
 static char mqtt_secondary_reason[64];
 static int prometheus_secondary_switch_count;
 static int mqtt_secondary_enabled_state = -1;
@@ -1138,6 +1147,180 @@ static void test_audio_rx_source_filter(void) {
     rtp_socket = -1;
 }
 
+static void test_vds_address_write_guard(void) {
+    unsigned char addr_250[4] = {0xFB, 0x18, 0xFA, 0x2D};
+    unsigned char addr_2[4] = {0xFB, 0x18, 0x02, 0x25};
+    unsigned char reset[4] = {0xFB, 0x20, 0x00, 0x2B};
+    int reboots;
+
+    reset_records();
+    vds_frame_count = 0;
+    vds_last_reported_address = -1;
+
+    /* Not armed: a write sends nothing. */
+    mqtt_set_vds_address_callback(1, NULL);
+    CHECK(vds_frame_count == 0);
+    CHECK(mqtt_vds_armed_state == 0);
+
+    /* Read with an unknown address sends the FB 10 04 query. */
+    mqtt_read_vds_address_callback(NULL);
+    CHECK(vds_frame_count == 1 && vds_frames[0][0] == 0x10 && vds_frames[0][1] == 0x04);
+
+    /* The MCU reports "unprogrammed": a read would store 4, so it is refused. */
+    handle_uart_frame(addr_250);
+    CHECK(vds_last_reported_address == 250);
+    mqtt_read_vds_address_callback(NULL);
+    CHECK(vds_frame_count == 1);
+
+    /* CMD_RESET reboots unless a write is armed. */
+    reboots = system_count;
+    handle_uart_frame(reset);
+    CHECK(system_count == reboots + 1);
+    mqtt_set_vds_write_armed_callback(1, NULL);
+    CHECK(mqtt_vds_armed_state == 1 && vds_write_is_armed());
+    handle_uart_frame(reset);
+    CHECK(system_count == reboots + 1);
+
+    /* Armed: one write (plus a read-back), then disarmed. */
+    vds_frame_count = 0;
+    mqtt_set_vds_address_callback(2, NULL);
+    CHECK(vds_frame_count == 2);
+    CHECK(vds_frames[0][0] == 0x10 && vds_frames[0][1] == 2);
+    CHECK(vds_frames[1][1] == 0x04);
+    CHECK(!vds_write_is_armed() && mqtt_vds_armed_state == 0);
+    handle_uart_frame(addr_2);
+    CHECK(vds_last_reported_address == 2);
+
+    /* A second write needs a new arm; out of range is refused but disarms. */
+    mqtt_set_vds_address_callback(3, NULL);
+    CHECK(vds_frame_count == 2);
+    mqtt_set_vds_write_armed_callback(1, NULL);
+    mqtt_set_vds_address_callback(250, NULL);
+    CHECK(vds_frame_count == 2 && !vds_write_is_armed());
+
+    /* An arm lapses on its own. */
+    mqtt_set_vds_write_armed_callback(1, NULL);
+    vds_write_armed_until_ms = monotonic_ms() - 1;
+    vds_expire_write_arm();
+    CHECK(mqtt_vds_armed_state == 0 && !vds_write_is_armed());
+}
+
+static void test_backchannel_gate(void) {
+    reset_records();
+    app_config.rtsp_backchannel_requires_line = 1;
+    clear_audio_sip_target();
+    set_call_active_status(PJ_FALSE);
+
+    /* Line closed: client audio is dropped, and nothing opens the line. */
+    CHECK(!backchannel_playback_allowed(NULL));
+    CHECK(intercom_counts[INTERCOM_CMD_START_CALL] == 0);
+
+    /* Line open (call / ring answered): audible. */
+    set_call_active_status(PJ_TRUE);
+    CHECK(backchannel_playback_allowed(NULL));
+
+    /* A SIP call's media owns the speaker. */
+    start_audio_session("198.51.100.9", 9000);
+    CHECK(!backchannel_playback_allowed(NULL));
+    stop_audio_session();
+
+    /* Explicit opt-out of the line requirement. */
+    set_call_active_status(PJ_FALSE);
+    mqtt_set_int_setting_callback("rtsp_backchannel_requires_line", 0, NULL);
+    CHECK(strcmp(mqtt_last_int_setting_key, "rtsp_backchannel_requires_line") == 0);
+    CHECK(mqtt_last_int_setting_value == 0);
+    CHECK(backchannel_playback_allowed(NULL));
+    CHECK(intercom_counts[INTERCOM_CMD_START_CALL] == 0);
+    mqtt_set_int_setting_callback("rtsp_backchannel_requires_line", 1, NULL);
+
+    mqtt_set_int_setting_callback("rtsp_backchannel_enabled", 0, NULL);
+    CHECK(rtsp_backchannel_enabled_state == 0 && app_config.rtsp_backchannel_enabled == 0);
+    mqtt_set_int_setting_callback("rtsp_backchannel_enabled", 1, NULL);
+    CHECK(rtsp_backchannel_enabled_state == 1);
+}
+
+static void test_rtsp_line_hold_settings(void) {
+    reset_records();
+    set_call_active_status(PJ_FALSE);
+    fake_sip_state = SIP_CALL_STATE_IDLE;
+
+    /* Default off: viewers never open the building line. */
+    CHECK(app_config.rtsp_intercom_line_enabled == 0);
+    rtsp_intercom_line_sync(1, "test");
+    CHECK(intercom_counts[INTERCOM_CMD_START_CALL] == 0);
+
+    /* Opt-in from HA: the line follows viewers, and disabling releases it. */
+    mqtt_set_int_setting_callback("rtsp_intercom_line_enabled", 1, NULL);
+    CHECK(mqtt_last_int_setting_value == 1);
+    rtsp_intercom_line_sync(1, "test");
+    CHECK(intercom_counts[INTERCOM_CMD_START_CALL] == 1);
+    CHECK(rtsp_line_opened_by_us);
+    mqtt_set_int_setting_callback("rtsp_intercom_line_enabled", 0, NULL);
+    CHECK(intercom_counts[INTERCOM_CMD_STOP_CALL] == 1);
+    CHECK(!rtsp_line_opened_by_us && !get_call_active_status());
+    rtsp_intercom_line_sync(1, "test");
+    CHECK(intercom_counts[INTERCOM_CMD_START_CALL] == 1);
+
+    mqtt_set_int_setting_callback("rtsp_intercom_line_max_seconds", 99999, NULL);
+    CHECK(app_config.rtsp_intercom_line_max_seconds == 3600);
+    mqtt_set_int_setting_callback("rtsp_intercom_line_max_seconds", -5, NULL);
+    CHECK(app_config.rtsp_intercom_line_max_seconds == 0);
+    mqtt_set_int_setting_callback("rtsp_intercom_line_max_seconds", 180, NULL);
+}
+
+static void test_audio_silence_health(void) {
+    unsigned long long t = 1000000ULL;
+
+    reset_records();
+    set_call_active_status(PJ_FALSE);
+    fake_sip_state = SIP_CALL_STATE_IDLE;
+    app_config.audio_silence_recovery_enabled = 0;
+    app_config.audio_silence_reboot_enabled = 0;
+    set_audio_engine_running(1);
+    rtsp_audio_clients = 1;
+    audio_health_ok = 1;
+    audio_silent_since_ms = 0;
+    audio_silence_faults = 0;
+    mqtt_health_state = -1;
+
+    /* Noise keeps it healthy. */
+    audio_input_peak = 40;
+    audio_health_check(t);
+    CHECK(audio_silent_since_ms == 0 && audio_silence_faults == 0);
+
+    /* 20 s flat: reported, no restart or reboot when both are off. */
+    audio_input_peak = 0;
+    audio_health_check(t += 5000ULL);
+    audio_health_check(t += 20000ULL);
+    CHECK(audio_silence_faults == 1 && mqtt_health_state == 0);
+    CHECK(strcmp(mqtt_health_detail, "audio input silent") == 0);
+    CHECK(audio_stop_count == 0 && reboot_count == 0);
+
+    /* Reboot is opt-in and deferred while the intercom line is open. */
+    app_config.audio_silence_reboot_enabled = 1;
+    audio_health_check(t += 20000ULL);
+    set_call_active_status(PJ_TRUE);
+    audio_health_check(t += 20000ULL);
+    CHECK(audio_silence_faults == 3 && reboot_count == 0);
+    set_call_active_status(PJ_FALSE);
+    audio_health_check(t += 20000ULL);
+    CHECK(reboot_count == 1);
+
+    /* Sound returns: healthy again. */
+    audio_input_peak = 30;
+    audio_health_check(t += 5000ULL);
+    CHECK(mqtt_health_state == 1 && audio_silence_faults == 0);
+
+    /* No listeners: never judged. */
+    rtsp_audio_clients = 0;
+    audio_input_peak = 0;
+    audio_health_check(t += 60000ULL);
+    CHECK(audio_silent_since_ms == 0);
+    app_config.audio_silence_reboot_enabled = 0;
+    app_config.audio_silence_recovery_enabled = 1;
+    set_audio_engine_running(0);
+}
+
 int main(void) {
     test_dtmf_paths();
     test_intercom_and_call_transitions();
@@ -1156,6 +1339,10 @@ int main(void) {
     test_secondary_camera_guards();
     test_secondary_camera_call_flow();
     test_secondary_camera_mqtt_settings();
+    test_vds_address_write_guard();
+    test_backchannel_gate();
+    test_rtsp_line_hold_settings();
+    test_audio_silence_health();
     if (call_session_ready) {
         call_session_destroy(&current_call_session);
         call_session_ready = 0;
@@ -1193,6 +1380,7 @@ pj_status_t sip_calling_set_target_uri(const char *target_uri) {
     (void)target_uri; return fake_set_target_status;
 }
 void sip_calling_set_video_config(int port, int payload) { (void)port; (void)payload; }
+void sip_calling_set_local_ip(const char *local_ip) { (void)local_ip; }
 pj_status_t sip_calling_make_call(void) {
     fake_make_call_count++;
     if (fake_make_call_status == PJ_SUCCESS) fake_sip_state = SIP_CALL_STATE_CALLING;
@@ -1254,6 +1442,14 @@ int intercom_send_command(intercom_cmd_t command) {
     pthread_mutex_unlock(&intercom_record_mutex);
     return 0;
 }
+int intercom_send_frame(unsigned char cmd, unsigned char data) {
+    if (vds_frame_count < 16) {
+        vds_frames[vds_frame_count][0] = cmd;
+        vds_frames[vds_frame_count][1] = data;
+        vds_frame_count++;
+    }
+    return 0;
+}
 void intercom_cleanup(void) {}
 
 int mqtt_init(const wibox_config_t *configuration, const char *ip,
@@ -1278,6 +1474,23 @@ void mqtt_publish_outgoing_call_target(const char *target) { (void)target; }
 void mqtt_publish_outgoing_call_timeout(int timeout) { (void)timeout; }
 void mqtt_publish_ring_snapshot_delay(int delay) { (void)delay; }
 void mqtt_publish_call_forward_enabled(int enabled) { (void)enabled; }
+void mqtt_publish_vds_address(int address) { (void)address; }
+void mqtt_publish_vds_write_armed(int armed) { mqtt_vds_armed_state = armed; }
+void mqtt_publish_int_setting(const char *key, int value) {
+    snprintf(mqtt_last_int_setting_key, sizeof(mqtt_last_int_setting_key), "%s", key);
+    mqtt_last_int_setting_value = value;
+}
+void mqtt_publish_health(int ok, const char *detail) {
+    mqtt_health_state = ok;
+    snprintf(mqtt_health_detail, sizeof(mqtt_health_detail), "%s", detail ? detail : "");
+}
+void rtsp_stream_set_backchannel_enabled(int enabled) {
+    rtsp_backchannel_enabled_state = enabled;
+}
+void rtsp_stream_set_backchannel_gate(rtsp_stream_backchannel_gate_t gate, void *data) {
+    (void)data;
+    rtsp_backchannel_gate_fn = gate;
+}
 void mqtt_publish_rtsp_enabled(int enabled) { (void)enabled; }
 void mqtt_publish_sip_allowed_peers(const char *peers) {
     snprintf(mqtt_last_allowed_peers, sizeof(mqtt_last_allowed_peers), "%s", peers ? peers : "");
