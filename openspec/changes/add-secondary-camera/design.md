@@ -40,6 +40,13 @@ hang-up path takes only `secondary_camera_mutex`.
 - `camera/secondary` and `camera/secondary/reason` are retained. On every
   (re)connect the daemon republishes the last known state and reason
   (`OFF`/`idle` after start).
+- `camera/secondary/enabled/set` and `camera/secondary/max_ms/set` are
+  configuration topics: retained messages are accepted and replayed on
+  reconnect, and the clamped value is republished as retained state
+  (`camera/secondary/enabled`, `camera/secondary/max_ms`). Disabling while the
+  switch is active reverts immediately; toggling republishes or clears the
+  button discovery. The host MQTT test asserts every discovered command topic
+  is subscribed.
 - The `Show Hall Camera` button discovery is retained when enabled and cleared
   (empty retained payload) when disabled.
 

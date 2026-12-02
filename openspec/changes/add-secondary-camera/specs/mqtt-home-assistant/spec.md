@@ -18,6 +18,14 @@ discovery only while `video_secondary_enabled` is ON.
 - AND a non-retained `PRESS` or duration payload reaches the daemon
 - AND a retained or invalid payload is ignored
 
+#### Scenario: Settings changed from Home Assistant
+
+- GIVEN the `Hall Camera Enabled` switch and `Hall Camera Duration` number
+- WHEN Home Assistant publishes retained `camera/secondary/enabled/set` or
+  `camera/secondary/max_ms/set`
+- THEN the daemon is subscribed to both topics and applies the value
+- AND republishes the accepted, clamped value as retained state
+
 #### Scenario: Refusal is visible
 
 - GIVEN a secondary camera request is refused

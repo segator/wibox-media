@@ -21,8 +21,32 @@ typedef struct {
     int sip_outgoing_enabled;
     int secondary_count;
     int secondary_last_ms;
+    int secondary_enabled;
+    int secondary_max_ms;
+    int hangup_on_unlock;
     char outgoing_target[256];
 } harness_state_t;
+
+static void on_secondary_enabled(int enabled, void* user_data) {
+    harness_state_t* state = (harness_state_t*)user_data;
+    state->secondary_enabled = enabled;
+    mqtt_publish_video_secondary_enabled(enabled);
+    printf("CALLBACK secondary_enabled=%d\n", enabled);
+}
+
+static void on_secondary_max_ms(int max_ms, void* user_data) {
+    harness_state_t* state = (harness_state_t*)user_data;
+    state->secondary_max_ms = max_ms;
+    mqtt_publish_video_secondary_max_ms(max_ms);
+    printf("CALLBACK secondary_max_ms=%d\n", max_ms);
+}
+
+static void on_hangup_on_unlock(int enabled, void* user_data) {
+    harness_state_t* state = (harness_state_t*)user_data;
+    state->hangup_on_unlock = enabled;
+    mqtt_publish_hangup_on_door_unlock(enabled);
+    printf("CALLBACK hangup_on_door_unlock=%d\n", enabled);
+}
 
 static void on_request_secondary_camera(int duration_ms, void* user_data) {
     harness_state_t* state = (harness_state_t*)user_data;
@@ -139,6 +163,9 @@ int main(void) {
     state.call_forward_value = -1;
     state.sip_outgoing_enabled = -1;
     state.secondary_last_ms = -1;
+    state.secondary_enabled = -1;
+    state.secondary_max_ms = -1;
+    state.hangup_on_unlock = -1;
 
     config_init_defaults(&config);
     if (config.audio_input_gain_percent != 35 ||
@@ -176,6 +203,9 @@ int main(void) {
     callbacks.set_ring_snapshot_delay = on_ring_snapshot_delay;
     callbacks.set_call_forward_enabled = on_call_forward_enabled;
     callbacks.request_secondary_camera = on_request_secondary_camera;
+    callbacks.set_video_secondary_enabled = on_secondary_enabled;
+    callbacks.set_video_secondary_max_ms = on_secondary_max_ms;
+    callbacks.set_hangup_on_door_unlock = on_hangup_on_unlock;
 
     if (mqtt_init(&config, "127.0.0.1", &callbacks, &state) != 0) {
         return 2;
@@ -197,6 +227,9 @@ int main(void) {
                            state.simulate_handset_count != 1 ||
                            state.sip_outgoing_enabled != 0 ||
                            state.secondary_count != 2 ||
+                           state.secondary_enabled != 0 ||
+                           state.secondary_max_ms != 7000 ||
+                           state.hangup_on_unlock != 0 ||
                            strcmp(state.outgoing_target, "sip:3000@example.test") != 0); i++) {
         usleep(100000);
     }
@@ -258,8 +291,10 @@ int main(void) {
     mqtt_publish_video_active(0);
     mqtt_publish_media_state("idle");
     mqtt_stop();
-    printf("RESULT secondary=%d secondary_last_ms=%d\n",
-           state.secondary_count, state.secondary_last_ms);
+    printf("RESULT secondary=%d secondary_last_ms=%d secondary_enabled=%d "
+           "secondary_max_ms=%d hangup_on_unlock=%d\n",
+           state.secondary_count, state.secondary_last_ms,
+           state.secondary_enabled, state.secondary_max_ms, state.hangup_on_unlock);
     printf("RESULT open=%d f1=%d snapshot=%d video=%d rtsp=%d bitrate=%d timeout=%d ring_snapshot_delay=%d call_forward=%d reboot=%d ding=%d handset=%d sip_outgoing=%d target=%s\n",
            state.open_count, state.f1_count, state.snapshot_count,
            state.video_value, state.rtsp_value, state.video_bitrate, state.call_timeout,
@@ -273,5 +308,7 @@ int main(void) {
             state.simulate_ding_count == 1 && state.simulate_handset_count == 1 &&
             state.sip_outgoing_enabled == 0 &&
             state.secondary_count == 2 && state.secondary_last_ms == 2500 &&
+            state.secondary_enabled == 0 && state.secondary_max_ms == 7000 &&
+            state.hangup_on_unlock == 0 &&
             strcmp(state.outgoing_target, "sip:3000@example.test") == 0) ? 0 : 1;
 }

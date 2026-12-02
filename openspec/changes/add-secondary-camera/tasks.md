@@ -8,6 +8,8 @@
       (`make test-mqtt`).
 - [x] Guarded switch, timed revert and cancellation on line close; refusal when
       disabled, idle, busy or on UART error (`make test-sip-media-orchestration`).
+- [x] HA switch/number for both settings, subscribed and applied; every
+      discovered command topic asserted as subscribed (`make test-mqtt`).
 - [x] Prometheus switch/refusal counters (`make test-prometheus`).
 - [x] Document configuration, MQTT contract, risks and the validation test in
       `docs/sip_media.md` and `docs/codes.md`.

@@ -14,7 +14,10 @@ about 5 s, then the Scrypted plugin hangs up.
   Sofia `CUart::OpenDoorBell(2)`, and recognise the same frame on RX for
   observability only.
 - Add `video_secondary_enabled` (default 0) and `video_secondary_max_ms`
-  (default 5000, clamped 1000..15000).
+  (default 5000, clamped 1000..15000), controllable from Home Assistant as a
+  switch and a number, persisted through retained MQTT commands.
+- Subscribe `call/hangup_on_door_unlock/set`, whose switch was already
+  discovered but never subscribed.
 - Add the MQTT command `camera/secondary/set` (`ON`/`PRESS`/duration in ms),
   the retained state `camera/secondary` plus `camera/secondary/reason`, and a
   `Show Hall Camera` Home Assistant button only when enabled.

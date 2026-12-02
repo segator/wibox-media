@@ -47,6 +47,8 @@ static pthread_mutex_t intercom_record_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int mqtt_secondary_state;
 static char mqtt_secondary_reason[64];
 static int prometheus_secondary_switch_count;
+static int mqtt_secondary_enabled_state = -1;
+static int mqtt_secondary_max_ms_state = -1;
 static int prometheus_secondary_refused_count;
 static int intercom_fail_command;
 static int mqtt_ring_state;
@@ -595,6 +597,36 @@ static void test_secondary_camera_call_flow(void) {
     CHECK(close_intercom_call("test") == 0);
 }
 
+static void test_secondary_camera_mqtt_settings(void) {
+    reset_records();
+
+    /* The HA switch enables the feature at runtime (no file edit needed). */
+    mqtt_set_video_secondary_enabled_callback(1, NULL);
+    CHECK(app_config.video_secondary_enabled == 1);
+    CHECK(mqtt_secondary_enabled_state == 1);
+    mqtt_set_video_secondary_max_ms_callback(500, NULL);
+    CHECK(app_config.video_secondary_max_ms == 1000);
+    CHECK(mqtt_secondary_max_ms_state == 1000);
+    mqtt_set_video_secondary_max_ms_callback(60000, NULL);
+    CHECK(app_config.video_secondary_max_ms == 15000);
+    mqtt_set_video_secondary_max_ms_callback(4000, NULL);
+    CHECK(app_config.video_secondary_max_ms == 4000);
+
+    /* Turning the switch off during a switch restores the main panel now. */
+    CHECK(ensure_intercom_call_open("test") == 1);
+    CHECK(request_secondary_camera(0, "test") == 1);
+    mqtt_set_video_secondary_enabled_callback(0, NULL);
+    CHECK(app_config.video_secondary_enabled == 0);
+    CHECK(mqtt_secondary_enabled_state == 0);
+    CHECK(!secondary_camera_is_active());
+    CHECK(intercom_count(INTERCOM_CMD_START_CALL) == 2);
+    CHECK(secondary_reason_is("reverted"));
+    CHECK(request_secondary_camera(0, "test") == 0);
+    CHECK(secondary_reason_is("refused:disabled"));
+    CHECK(intercom_count(INTERCOM_CMD_START_CALL_PANEL2) == 1);
+    CHECK(close_intercom_call("test") == 0);
+}
+
 static void set_request_method(pjsip_rx_data *request, pjsip_msg *message,
                                int id, char *name) {
     memset(request, 0, sizeof(*request));
@@ -645,6 +677,7 @@ int main(void) {
     test_sip_dispatch();
     test_secondary_camera_guards();
     test_secondary_camera_call_flow();
+    test_secondary_camera_mqtt_settings();
     if (call_session_ready) {
         call_session_destroy(&current_call_session);
         call_session_ready = 0;
@@ -762,6 +795,12 @@ void mqtt_publish_outgoing_call_timeout(int timeout) { (void)timeout; }
 void mqtt_publish_ring_snapshot_delay(int delay) { (void)delay; }
 void mqtt_publish_call_forward_enabled(int enabled) { (void)enabled; }
 void mqtt_publish_rtsp_enabled(int enabled) { (void)enabled; }
+void mqtt_publish_video_secondary_enabled(int enabled) {
+    mqtt_secondary_enabled_state = enabled;
+}
+void mqtt_publish_video_secondary_max_ms(int max_ms) {
+    mqtt_secondary_max_ms_state = max_ms;
+}
 void mqtt_publish_secondary_camera(int active, const char *reason) {
     pthread_mutex_lock(&intercom_record_mutex);
     mqtt_secondary_state = active;

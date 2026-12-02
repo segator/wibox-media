@@ -317,6 +317,8 @@ static int secondary_camera_revert(unsigned int generation, const char* reason);
 static void secondary_camera_cancel(const char* reason);
 static int secondary_camera_is_active(void);
 static void mqtt_request_secondary_camera_callback(int duration_ms, void* user_data);
+static void mqtt_set_video_secondary_enabled_callback(int enabled, void* user_data);
+static void mqtt_set_video_secondary_max_ms_callback(int max_ms, void* user_data);
 static void mqtt_open_door_callback(void* user_data);
 static void mqtt_trigger_f1_callback(void* user_data);
 static void mqtt_reboot_device_callback(void* user_data);
@@ -1653,6 +1655,37 @@ static int request_secondary_camera(int duration_ms, const char* source) {
 static void mqtt_request_secondary_camera_callback(int duration_ms, void* user_data) {
     (void)user_data;
     request_secondary_camera(duration_ms, "mqtt");
+}
+
+static void mqtt_set_video_secondary_enabled_callback(int enabled, void* user_data) {
+    unsigned int generation;
+    int active;
+    (void)user_data;
+
+    app_config.video_secondary_enabled = enabled ? 1 : 0;
+    printf("MQTT video_secondary_enabled set to %d\n", app_config.video_secondary_enabled);
+    mqtt_publish_video_secondary_enabled(app_config.video_secondary_enabled);
+    if (app_config.video_secondary_enabled) {
+        return;
+    }
+
+    /* Disabling while switched: restore the main panel right away. */
+    pthread_mutex_lock(&secondary_camera_mutex);
+    active = secondary_camera_active;
+    generation = secondary_camera_generation;
+    pthread_mutex_unlock(&secondary_camera_mutex);
+    if (active) {
+        secondary_camera_revert(generation, "disabled");
+    }
+}
+
+static void mqtt_set_video_secondary_max_ms_callback(int max_ms, void* user_data) {
+    (void)user_data;
+
+    /* Applies to the next request; an active switch keeps its deadline. */
+    app_config.video_secondary_max_ms = config_clamp_video_secondary_max_ms(max_ms);
+    printf("MQTT video_secondary_max_ms set to %d\n", app_config.video_secondary_max_ms);
+    mqtt_publish_video_secondary_max_ms(app_config.video_secondary_max_ms);
 }
 
 static void mqtt_open_door_callback(void* user_data) {
@@ -3274,6 +3307,8 @@ int main(int argc, char *argv[]) {
     mqtt_callbacks.set_call_forward_enabled = mqtt_set_call_forward_enabled_callback;
     mqtt_callbacks.set_rtsp_enabled = mqtt_set_rtsp_enabled_callback;
     mqtt_callbacks.request_secondary_camera = mqtt_request_secondary_camera_callback;
+    mqtt_callbacks.set_video_secondary_enabled = mqtt_set_video_secondary_enabled_callback;
+    mqtt_callbacks.set_video_secondary_max_ms = mqtt_set_video_secondary_max_ms_callback;
     mqtt_init(&app_config, local_ip, &mqtt_callbacks, NULL);
     if (app_config.prometheus_enabled && prometheus_start(app_config.prometheus_port) < 0) {
         printf("Warning: Failed to start Prometheus exporter\n");
