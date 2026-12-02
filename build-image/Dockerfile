@@ -68,10 +68,23 @@ RUN set -eu; \
     find . -type d -name output -prune -exec rm -rf {} +
 
 FROM base
+ARG CROSS=arm-goke-linux-uclibcgnueabi
 ARG PJSIP_VERSION=2.11.1
 LABEL org.opencontainers.image.source="https://github.com/acseven/wibox-media" \
       org.opencontainers.image.description="WiBox firmware base build image (public toolchain + PJSIP 2.11.1)" \
       org.opencontainers.image.licenses="GPL-3.0-or-later"
 COPY --from=pjsip /opt/pjproject-${PJSIP_VERSION} /opt/pjproject-${PJSIP_VERSION}
 COPY gk710x-ap /opt/gk710x/ap
+# Unaligned accesses corrupt data on the GK7102S (see toolchain-wrapper.sh).
+# Refuse to produce an image whose compiler wrapper or PJSIP enable them.
+RUN set -eu; \
+    printf 'int main(void) { return 0; }\n' > /tmp/unaligned-check.c; \
+    ${CROSS}-gcc -c /tmp/unaligned-check.c -o /tmp/unaligned-check.o; \
+    for f in /tmp/unaligned-check.o /opt/pjproject-${PJSIP_VERSION}/*/lib/*.a; do \
+      if ${CROSS}-readelf -A "${f}" | grep -q Tag_CPU_unaligned_access; then \
+        echo "${f}: built with unaligned access; the wrapper must pass -mno-unaligned-access" >&2; \
+        exit 1; \
+      fi; \
+    done; \
+    rm -f /tmp/unaligned-check.c /tmp/unaligned-check.o
 WORKDIR /build

@@ -29,7 +29,8 @@ docker run --rm --entrypoint /bin/bash -v "$(pwd)":/build -w /build \
     echo "== $bin"
     echo "   class=$(printf "%s\n" "$hdr" | sed -n "s/^ *Class: *//p") machine=$(printf "%s\n" "$hdr" | sed -n "s/^ *Machine: *//p")"
     echo "   flags=$(printf "%s\n" "$hdr" | sed -n "s/^ *Flags: *//p")"
-    echo "   interpreter=${interp:-<static>} cpu_arch=${cpu:-?} fp_arch=${fp:-none}"
+    unaligned=$(printf "%s\n" "$attrs" | sed -n "s/^ *Tag_CPU_unaligned_access: //p")
+    echo "   interpreter=${interp:-<static>} cpu_arch=${cpu:-?} fp_arch=${fp:-none} unaligned_access=${unaligned:-none}"
     echo "   needed=${needed}"
     printf "%s\n" "$hdr" | grep -q "Class: *ELF32" || fail "$bin" "not ELF32"
     printf "%s\n" "$hdr" | grep -q "Machine: *ARM" || fail "$bin" "not ARM"
@@ -38,6 +39,7 @@ docker run --rm --entrypoint /bin/bash -v "$(pwd)":/build -w /build \
     printf "%s\n" "$attrs" | grep -q "Tag_ABI_VFP_args: VFP registers" && fail "$bin" "VFP register calling convention"
     [ "$interp" = "/lib/ld-uClibc.so.0" ] || fail "$bin" "interpreter is ${interp:-none}"
     [ "$cpu" = "v6K" ] || fail "$bin" "Tag_CPU_arch is ${cpu:-none}, expected v6K"
+    [ -z "$unaligned" ] || fail "$bin" "built with unaligned access (${unaligned}); needs -mno-unaligned-access"
     for lib in $needed; do
       case "$allowed" in *" $lib "*) ;; *) fail "$bin" "unexpected NEEDED $lib" ;; esac
     done

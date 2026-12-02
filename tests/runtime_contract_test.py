@@ -139,6 +139,14 @@ def check_boot_and_release_contracts():
                   "require_absent \"bin/sip_media\""):
         require(token in verifier, f"image invariant missing {token}")
 
+    wrapper = read("build-image/toolchain-wrapper.sh")
+    require("-mno-unaligned-access" in wrapper,
+            "compiler wrapper allows unaligned-access code, which corrupts data on the GK7102S")
+    require("Tag_CPU_unaligned_access" in verifier,
+            "image verification does not reject ELF files built with unaligned access")
+    require("Tag_CPU_unaligned_access" in read("scripts/verify_binary_abi.sh"),
+            "ABI verification does not reject binaries built with unaligned access")
+
     workflow = read(".github/workflows/firmware.yml")
     ordered(workflow, "make test", "make build", "make verify-image")
     for token in ("SHA256SUMS", "MD5SUMS", "actions/upload-artifact"):
