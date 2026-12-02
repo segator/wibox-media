@@ -18,6 +18,7 @@ typedef struct {
     int video_idr_interval;
     int video_brc_mode;
     int video_rtsp_periodic_idr_ms;
+    char video_h264_profile_level_id[8];
     int ring_snapshot_delay_ms;
     int video_recording_enabled;
     char video_recording_path[256];

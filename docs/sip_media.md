@@ -126,6 +126,7 @@ Advanced H.264 encoder knobs:
 | `video_gop_n` | `25` | Main stream GOP length. At 25 fps this gives roughly one natural IDR per second. |
 | `video_idr_interval` | `1` | IDR interval inside the GK H.264 config. Keep `1` unless testing carefully. |
 | `video_brc_mode` | `0` | Bitrate-control mode passed to the GK encoder. `0` is the stable default; `1` has been tested but can exceed the requested bitrate. |
+| `video_h264_profile_level_id` | `42e01e` | H.264 `profile-level-id` advertised in SIP and RTSP SDP (six hex digits). The D1 encoder actually emits Main profile level 3.0 (`4d401e`); set that value if a WebRTC peer (Asterisk → browser) rejects or mis-decodes the stream. Invalid values are ignored. |
 | `video_rtsp_periodic_idr_ms` | `0` | Extra periodic IDR requests for RTSP. `0` disables them; new RTSP/SIP clients still request one IDR on attach. |
 
 The default GOP/IDR policy is intentionally conservative: use the encoder's

@@ -1,6 +1,7 @@
 #include "rtsp_stream.h"
 
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -50,6 +51,7 @@ static int video_pipe_write_fd = -1;
 static int rtsp_port = DEFAULT_RTSP_PORT;
 static char rtsp_local_ip[64] = "127.0.0.1";
 static int rtsp_video_enabled = 1;
+static char rtsp_h264_profile_level_id[8] = "42e01e";
 static char rtsp_auth_basic[256];
 static volatile int running = 0;
 static unsigned long video_pipe_packets = 0;
@@ -416,8 +418,9 @@ static void handle_describe(rtsp_client_t *client, int cseq)
         snprintf(video_sdp, sizeof(video_sdp),
                  "m=video 0 RTP/AVP 96\r\n"
                  "a=rtpmap:96 H264/90000\r\n"
-                 "a=fmtp:96 packetization-mode=1;profile-level-id=42e01e\r\n"
-                 "a=control:trackID=0\r\n");
+                 "a=fmtp:96 packetization-mode=1;profile-level-id=%s\r\n"
+                 "a=control:trackID=0\r\n",
+                 rtsp_h264_profile_level_id);
     }
 
     snprintf(sdp, sizeof(sdp),
@@ -932,6 +935,25 @@ void rtsp_stream_stop(void)
 
     pthread_join(listener_thread, NULL);
     pthread_join(video_reader_thread, NULL);
+}
+
+static int rtsp_is_profile_level_id(const char *value)
+{
+    int i;
+
+    if (!value) return 0;
+    for (i = 0; i < 6; i++) {
+        if (!isxdigit((unsigned char)value[i])) return 0;
+    }
+    return value[6] == '\0';
+}
+
+void rtsp_stream_set_h264_profile_level_id(const char *profile_level_id)
+{
+    if (rtsp_is_profile_level_id(profile_level_id)) {
+        snprintf(rtsp_h264_profile_level_id, sizeof(rtsp_h264_profile_level_id),
+                 "%.6s", profile_level_id);
+    }
 }
 
 void rtsp_stream_set_video_enabled(int enabled)

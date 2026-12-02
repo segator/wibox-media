@@ -654,6 +654,8 @@ int rtsp_stream_start(int port, const char *ip, int video,
 }
 void rtsp_stream_stop(void) { rtsp_stop_count++; }
 void rtsp_stream_set_video_enabled(int enabled) { (void)enabled; }
+void rtsp_stream_set_h264_profile_level_id(const char *profile_level_id) { (void)profile_level_id; }
+void sip_sdp_set_h264_profile_level_id(const char *profile_level_id) { (void)profile_level_id; }
 int rtsp_stream_get_video_pipe_fd(void) { return -1; }
 int rtsp_stream_get_video_client_count(void) { return rtsp_video_clients; }
 int rtsp_stream_get_audio_client_count(void) { return rtsp_audio_clients; }

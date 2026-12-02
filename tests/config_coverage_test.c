@@ -55,6 +55,7 @@ static int test_defaults_and_missing_file(void)
     CHECK_INT(config, outgoing_call_timeout, 60);
     CHECK_INT(config, video_enabled, 0);
     CHECK_INT(config, video_bitrate_kbps, 4096);
+    CHECK_STR(config, video_h264_profile_level_id, "42e01e");
     CHECK_INT(config, ring_snapshot_delay_ms, 2000);
     CHECK_INT(config, rtsp_enabled, 0);
     CHECK_INT(config, mqtt_enabled, 1);
@@ -89,6 +90,7 @@ static int test_all_supported_keys(void)
         "video_idr_interval=2\n"
         "video_brc_mode=1\n"
         "video_rtsp_periodic_idr_ms=1000\n"
+        "video_h264_profile_level_id=4d401e\n"
         "ring_snapshot_delay_ms=1250\n"
         "video_recording_enabled=1\n"
         "video_recording_path=/tmp/test-recording.h264\n"
@@ -151,6 +153,7 @@ static int test_all_supported_keys(void)
     CHECK_INT(config, video_idr_interval, 2);
     CHECK_INT(config, video_brc_mode, 1);
     CHECK_INT(config, video_rtsp_periodic_idr_ms, 1000);
+    CHECK_STR(config, video_h264_profile_level_id, "4d401e");
     CHECK_INT(config, ring_snapshot_delay_ms, 1250);
     CHECK_INT(config, video_recording_enabled, 1);
     CHECK_STR(config, video_recording_path, "/tmp/test-recording.h264");

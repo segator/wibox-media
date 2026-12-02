@@ -25,6 +25,17 @@ static char* trim_whitespace(char* str) {
     return str;
 }
 
+/* RFC 6184 profile-level-id: exactly six hex digits. */
+static int config_is_profile_level_id(const char* value) {
+    int i;
+
+    if (!value) return 0;
+    for (i = 0; i < 6; i++) {
+        if (!isxdigit((unsigned char)value[i])) return 0;
+    }
+    return value[6] == '\0';
+}
+
 void config_init_defaults(wibox_config_t* config) {
     if (!config) return;
 
@@ -43,6 +54,8 @@ void config_init_defaults(wibox_config_t* config) {
     config->video_idr_interval = 1;
     config->video_brc_mode = 0;
     config->video_rtsp_periodic_idr_ms = 0;
+    snprintf(config->video_h264_profile_level_id,
+             sizeof(config->video_h264_profile_level_id), "%s", "42e01e");
     config->ring_snapshot_delay_ms = 2000;
     config->video_recording_enabled = 0;
     strcpy(config->video_recording_path, "/tmp/wibox-last-call.h264");
@@ -157,6 +170,11 @@ static int parse_config_line(const char* line, wibox_config_t* config) {
         config->video_brc_mode = atoi(value);
     } else if (strcmp(key, "video_rtsp_periodic_idr_ms") == 0) {
         config->video_rtsp_periodic_idr_ms = atoi(value);
+    } else if (strcmp(key, "video_h264_profile_level_id") == 0) {
+        if (config_is_profile_level_id(value)) {
+            snprintf(config->video_h264_profile_level_id,
+                     sizeof(config->video_h264_profile_level_id), "%.6s", value);
+        }
     } else if (strcmp(key, "ring_snapshot_delay_ms") == 0) {
         config->ring_snapshot_delay_ms = atoi(value);
     } else if (strcmp(key, "video_recording_enabled") == 0) {
@@ -334,6 +352,7 @@ void config_print(const wibox_config_t* config) {
     printf("video_idr_interval = %d\n", config->video_idr_interval);
     printf("video_brc_mode = %d\n", config->video_brc_mode);
     printf("video_rtsp_periodic_idr_ms = %d\n", config->video_rtsp_periodic_idr_ms);
+    printf("video_h264_profile_level_id = %s\n", config->video_h264_profile_level_id);
     printf("ring_snapshot_delay_ms = %d\n", config->ring_snapshot_delay_ms);
     printf("video_recording_enabled = %d\n", config->video_recording_enabled);
     printf("video_recording_path = %s\n", config->video_recording_path);
