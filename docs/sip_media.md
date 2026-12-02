@@ -2,6 +2,10 @@
 
 `wibox-media-daemon` is the SIP, media, intercom, MQTT and update runtime.
 
+Alternative client route: [HomeKit via Scrypted](homekit_scrypted.md) uses the
+RTSP stream, MQTT and incoming SIP talk-back instead of an outgoing SIP call to
+Asterisk or another SIP client.
+
 ## Configuration
 
 Persistent config:
@@ -43,6 +47,8 @@ rtsp_port=8554
 rtsp_auth_user=
 rtsp_auth_pass=
 ring_snapshot_delay_ms=2000
+video_secondary_enabled=0
+video_secondary_max_ms=5000
 
 serial_listener_enabled=1
 intercom_device=/dev/ttySGK1
@@ -319,6 +325,7 @@ Important commands:
 START_CALL   FB 14 01 20
 STOP_CALL    FB 14 00 1F
 OPEN_DOOR    FB 12 01 1E
+START_CALL_PANEL2  FB 14 11 30  (opt-in secondary camera only, unverified)
 ```
 
 Important incoming frames:
@@ -373,6 +380,96 @@ paired to the VDS address. See [Getting Started](getting_started.md#10-doorbell-
 
 See [UART Codes](codes.md) for the full list.
 
+## Secondary (Hall) Camera — Experimental
+
+> **Untested on hardware.** This feature is off by default
+> (`video_secondary_enabled=0`). Enable it only to run the one-time validation
+> test below, and disable it again if that test fails. Both settings can be
+> changed from Home Assistant (no config file editing needed).
+
+Some Fermax installations have a second camera (for example a hall camera) on
+the same video pair as the entrance panel. Stock Sofia firmware supports two
+intercom channels: channel 1 is opened with `START_CALL` (`FB 14 01 20`) and
+channel 2 ("PANEL2") with `FB 14 11 30`. Both are closed with `FB 14 00 1F`.
+The WiBox has a single video input, so the second camera can only be shown by
+switching the source on the building line; the RTSP/SIP video stream stays the
+same and simply shows the other camera.
+
+The exact effect of `FB 14 11 30` while channel 1 is already open is **not
+verified**. It may switch the video source of the open line, or it may start a
+new channel-2 call. The daemon is therefore deliberately conservative:
+
+- It only acts while the panel line is **already open** (`call_active`: an
+  established SIP call, the MQTT open-door context, a manual snapshot context
+  or a developer simulation). It never opens the line by itself. Requests made
+  while the line is idle or only ringing are refused.
+- The switch is time-limited: `video_secondary_max_ms` (default `5000`, clamped
+  to `1000..15000`). An MQTT payload in milliseconds can shorten it but never
+  exceed it.
+- After the duration the daemon sends `START_CALL` (`FB 14 01 20`) to return to
+  the main panel. If the line closes first (SIP hang-up, UART hang-up, handset
+  answered), the normal `STOP_CALL` ends both channels and the pending revert is
+  cancelled, so no `START_CALL` is ever sent after a `STOP_CALL`.
+- Only one switch can be active at a time; repeated requests are refused.
+- The video worker is asked for an immediate IDR frame on both switches so RTSP
+  and SIP viewers update quickly.
+- No channel-2 door unlock is implemented or exposed.
+
+Configuration (file defaults; Home Assistant overrides them at runtime):
+
+```ini
+video_secondary_enabled=0   # 1 enables the MQTT command and the HA button
+video_secondary_max_ms=5000 # 1000..15000
+```
+
+Home Assistant exposes them as the `Hall Camera Enabled (experimental)` switch
+(`camera/secondary/enabled/set` = `ON|OFF`) and the `Hall Camera Duration`
+number (`camera/secondary/max_ms/set` = `1000..15000`). Like the other
+settings, HA publishes these commands retained, so the last value is replayed
+after a daemon or WiBox restart; the accepted (clamped) value is republished on
+`camera/secondary/enabled` and `camera/secondary/max_ms`. Turning the switch
+off while the hall camera is shown restores the main panel immediately. A new
+duration applies to the next request.
+
+MQTT:
+
+```text
+wibox/<hostname>/camera/secondary/set     = ON | PRESS | <duration ms>  (command, never retained)
+wibox/<hostname>/camera/secondary         = ON | OFF                    (retained state)
+wibox/<hostname>/camera/secondary/reason  = retained reason for the last change
+```
+
+`camera/secondary/reason` values: `idle`, `active`, `reverted`, `line_closed`,
+`revert_failed`, `refused:disabled`, `refused:line_not_open`,
+`refused:already_active` and `refused:uart_error`. Retained commands are
+ignored so a reconnect cannot replay a switch. When enabled, Home Assistant
+discovery adds a `Show Hall Camera` button; when disabled, its retained
+discovery config is cleared.
+
+Intended use: keep a SIP call open about 5 s after the door is unlocked (the
+Scrypted plugin hangs up N s after unlock, with `hangup_on_door_unlock=0` on the
+WiBox), have an automation publish `camera/secondary/set = PRESS` about 5 s
+after `door/unlocked`, and let the call end normally afterwards.
+
+### One-time validation test
+
+Run this once, at a quiet time when nobody is using the building intercom.
+
+1. Turn on `Hall Camera Enabled (experimental)` in Home Assistant.
+2. Start an established call with video (for example a SIP call to the WiBox)
+   and watch the RTSP stream.
+3. Publish `camera/secondary/set = PRESS` **once**.
+4. Check that the RTSP image changes to the hall camera for at most 5 s and
+   then returns to the entrance panel, and that `camera/secondary` goes
+   `ON` → `OFF` with reason `reverted`. Watch `uart/event` for any unexpected
+   frames (for example a hang-up).
+5. End the call normally.
+
+If the image does not change, the call drops, the line behaves oddly (for
+example a monitor in the building rings or shows a call), or the reason is
+anything other than `reverted`, turn `Hall Camera Enabled (experimental)` off
+and do not repeat the test.
+
 ## Home Assistant / MQTT
 
 The daemon publishes Home Assistant discovery using MQTT retained config
@@ -391,6 +488,10 @@ Commands:
 ```text
 wibox/<hostname>/door/open/set = PRESS
 wibox/<hostname>/f1/trigger/set = PRESS
+wibox/<hostname>/camera/secondary/set = ON|PRESS|<ms>  (only with video_secondary_enabled=1)
+wibox/<hostname>/camera/secondary/enabled/set = ON|OFF
+wibox/<hostname>/camera/secondary/max_ms/set = 1000..15000
+wibox/<hostname>/call/hangup_on_door_unlock/set = ON|OFF
 wibox/<hostname>/system/reboot/set = PRESS
 wibox/<hostname>/developer/mode/set = ON|OFF
 wibox/<hostname>/developer/simulate_ding/set = PRESS
@@ -425,6 +526,10 @@ wibox/<hostname>/media/state
 wibox/<hostname>/call/id
 wibox/<hostname>/call/event
 wibox/<hostname>/door/unlocked
+wibox/<hostname>/camera/secondary
+wibox/<hostname>/camera/secondary/reason
+wibox/<hostname>/camera/secondary/enabled
+wibox/<hostname>/camera/secondary/max_ms
 wibox/<hostname>/snapshot/image
 wibox/<hostname>/snapshot/take/availability
 wibox/<hostname>/snapshot/ring_delay_ms
@@ -601,6 +706,8 @@ wibox_uart_stop_rings_total
 wibox_uart_resets_total
 wibox_uart_push_state_total
 wibox_uart_f1_total
+wibox_secondary_camera_switches_total
+wibox_secondary_camera_refusals_total
 ```
 
 Some Prometheus gauges expose lower-level runtime state for monitoring even

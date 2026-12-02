@@ -27,6 +27,10 @@ typedef struct {
     void (*set_sip_incoming_block_after_hangup_ms)(int value_ms, void* user_data);
     void (*set_hangup_on_door_unlock_delay_ms)(int value_ms, void* user_data);
     void (*set_developer_simulated_ding_opens_panel)(int enabled, void* user_data);
+    /* duration_ms <= 0 means "use video_secondary_max_ms". */
+    void (*request_secondary_camera)(int duration_ms, void* user_data);
+    void (*set_video_secondary_enabled)(int enabled, void* user_data);
+    void (*set_video_secondary_max_ms)(int max_ms, void* user_data);
 } mqtt_callbacks_t;
 
 int mqtt_init(const wibox_config_t* app_config, const char* local_ip,
@@ -57,6 +61,9 @@ void mqtt_publish_sip_incoming_requires_ring_ms(int value_ms);
 void mqtt_publish_sip_incoming_block_after_hangup_ms(int value_ms);
 void mqtt_publish_hangup_on_door_unlock_delay_ms(int value_ms);
 void mqtt_publish_developer_simulated_ding_opens_panel(int enabled);
+void mqtt_publish_secondary_camera(int active, const char* reason);
+void mqtt_publish_video_secondary_enabled(int enabled);
+void mqtt_publish_video_secondary_max_ms(int max_ms);
 void mqtt_publish_media_state(const char* state);
 void mqtt_publish_call_id(const char* call_id);
 void mqtt_publish_call_event(const call_session_event_t* event);

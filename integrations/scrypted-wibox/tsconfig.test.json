@@ -1,0 +1,13 @@
+{
+    "extends": "./tsconfig.json",
+    "compilerOptions": {
+        "outDir": ".test-out",
+        "rootDir": ".",
+        "sourceMap": false
+    },
+    "include": [
+        "src/wibox-sip.ts",
+        "src/ring-guard.ts",
+        "test/**/*.ts"
+    ]
+}

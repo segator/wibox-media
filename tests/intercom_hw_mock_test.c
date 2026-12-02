@@ -112,9 +112,18 @@ int main(void)
         {INTERCOM_CMD_ENABLE_PUSH_STATE,  {0xFB, 0x19, 0x01, 0x25}, "enable_push_state",  "ENABLE_PUSH_STATE"},
         {INTERCOM_CMD_DISABLE_PUSH_STATE, {0xFB, 0x19, 0x00, 0x24}, "disable_push_state", "DISABLE_PUSH_STATE"},
         {INTERCOM_CMD_F1_ON,              {0xFB, 0x17, 0x01, 0x23}, "f1_on",              "F1_ON"},
-        {INTERCOM_CMD_F1_OFF,             {0xFB, 0x17, 0x00, 0x22}, "f1_off",             "F1_OFF"}
+        {INTERCOM_CMD_F1_OFF,             {0xFB, 0x17, 0x00, 0x22}, "f1_off",             "F1_OFF"},
+        {INTERCOM_CMD_START_CALL_PANEL2,  {0xFB, 0x14, 0x11, 0x30}, "start_call_panel2",  "START_CALL_PANEL2"}
     };
     size_t i;
+
+    /* Every TX frame must satisfy the Fermax checksum rule
+     * crc = (0x0B + cmd + arg) & 0xFF (docs/codes.md). */
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        CHECK(cases[i].frame[0] == 0xFB);
+        CHECK(cases[i].frame[3] ==
+              (unsigned char)((0x0B + cases[i].frame[1] + cases[i].frame[2]) & 0xFF));
+    }
 
     intercom_cleanup();
     CHECK(intercom_send_command(INTERCOM_CMD_START_CALL) == -1);

@@ -44,6 +44,10 @@ typedef struct {
     int video_bitrate_kbps;
     int sip_outgoing_call_enabled;
     int hangup_on_door_unlock;
+    int video_secondary_enabled;
+    int video_secondary_max_ms;
+    int secondary_camera_active;
+    char secondary_camera_reason[64];
     char outgoing_call_target[256];
     int outgoing_call_timeout;
     int ring_snapshot_delay_ms;
@@ -611,7 +615,7 @@ static void publish_uart_event_config(void) {
              "\"disable_push_state\",\"f1_on\",\"f1_off\",\"hang_up_0\","
              "\"hang_up_1\",\"physical_handset_answered\",\"push_state_0\",\"push_state_1\","
              "\"mcu_state_0\",\"mcu_state_1\",\"cmd_down_long_1\","
-             "\"cmd_down_long_2\",\"unknown_fb\"],"
+             "\"cmd_down_long_2\",\"start_call_panel2\",\"unknown_fb\"],"
              "\"icon\":\"mdi:serial-port\",%s}",
              uid, state_topic, mqtt_state.base_topic, dev);
     mqtt_publish_raw(topic, payload, 1);
@@ -767,6 +771,62 @@ static void publish_f1_button_config(void) {
              "\"availability_topic\":\"%s\",\"icon\":\"mdi:electric-switch\",%s}",
              uid, command_topic, mqtt_state.base_topic, dev);
     mqtt_publish_raw(topic, payload, 1);
+}
+
+/*
+ * Secondary (hall) camera button. Published only when the opt-in
+ * video_secondary_enabled setting is on; otherwise any retained discovery
+ * config from an earlier enabled run is cleared.
+ */
+static void publish_secondary_camera_button_config(void) {
+    char topic[256];
+    char command_topic[256];
+    char uid[192];
+    char dev[512];
+    char payload[1536];
+
+    discovery_topic(topic, sizeof(topic), "button", "secondary_camera");
+    if (!mqtt_state.video_secondary_enabled) {
+        clear_retained_topic(topic);
+        return;
+    }
+    topic_path(command_topic, sizeof(command_topic), "camera/secondary/set");
+    unique_id(uid, sizeof(uid), "secondary_camera");
+    device_json(dev, sizeof(dev));
+
+    snprintf(payload, sizeof(payload),
+             "{\"name\":\"Show Hall Camera\",\"unique_id\":\"%s\","
+             "\"command_topic\":\"%s\",\"payload_press\":\"PRESS\","
+             "\"availability_topic\":\"%s\",\"icon\":\"mdi:cctv\",%s}",
+             uid, command_topic, mqtt_state.base_topic, dev);
+    mqtt_publish_raw(topic, payload, 1);
+}
+
+static void publish_secondary_camera_settings_config(void) {
+    char topic[256];
+    char state_topic[256];
+    char command_topic[256];
+    char uid[192];
+    char dev[512];
+    char payload[1536];
+
+    discovery_topic(topic, sizeof(topic), "switch", "secondary_camera_enabled");
+    topic_path(state_topic, sizeof(state_topic), "camera/secondary/enabled");
+    topic_path(command_topic, sizeof(command_topic), "camera/secondary/enabled/set");
+    unique_id(uid, sizeof(uid), "secondary_camera_enabled");
+    device_json(dev, sizeof(dev));
+    snprintf(payload, sizeof(payload),
+             "{\"name\":\"Hall Camera Enabled (experimental)\",\"unique_id\":\"%s\","
+             "\"state_topic\":\"%s\",\"command_topic\":\"%s\","
+             "\"availability_topic\":\"%s\",\"payload_on\":\"ON\","
+             "\"payload_off\":\"OFF\",\"retain\":true,\"entity_category\":\"config\","
+             "\"icon\":\"mdi:cctv\",%s}",
+             uid, state_topic, command_topic, mqtt_state.base_topic, dev);
+    mqtt_publish_raw(topic, payload, 1);
+
+    publish_number_config("secondary_camera_max_ms", "Hall Camera Duration",
+                          "camera/secondary/max_ms", VIDEO_SECONDARY_MIN_MS,
+                          VIDEO_SECONDARY_MAX_MS, 500, "ms", "timer-outline");
 }
 
 static void publish_reboot_button_availability(void) {
@@ -1381,6 +1441,8 @@ void mqtt_publish_discovery(void) {
     }
     publish_button_config();
     publish_f1_button_config();
+    publish_secondary_camera_button_config();
+    publish_secondary_camera_settings_config();
     publish_reboot_button_config();
     publish_developer_mode_switch_config();
     publish_developer_simulate_ding_button_config();
@@ -1483,6 +1545,40 @@ void mqtt_publish_hangup_on_door_unlock(int enabled) {
     mqtt_state.hangup_on_door_unlock = enabled ? 1 : 0;
     publish_suffix("call/hangup_on_door_unlock",
                    mqtt_state.hangup_on_door_unlock ? "ON" : "OFF", 1);
+}
+
+void mqtt_publish_secondary_camera(int active, const char* reason) {
+    char safe_reason[sizeof(mqtt_state.secondary_camera_reason)];
+
+    /* Copy first: callers may pass mqtt_state.secondary_camera_reason itself. */
+    snprintf(safe_reason, sizeof(safe_reason), "%s",
+             reason && reason[0] ? reason : (active ? "active" : "idle"));
+    mqtt_state.secondary_camera_active = active ? 1 : 0;
+    memcpy(mqtt_state.secondary_camera_reason, safe_reason, sizeof(safe_reason));
+    publish_suffix("camera/secondary",
+                   mqtt_state.secondary_camera_active ? "ON" : "OFF", 1);
+    publish_suffix("camera/secondary/reason",
+                   mqtt_state.secondary_camera_reason, 1);
+}
+
+void mqtt_publish_video_secondary_enabled(int enabled) {
+    int changed = mqtt_state.video_secondary_enabled != (enabled ? 1 : 0);
+
+    mqtt_state.video_secondary_enabled = enabled ? 1 : 0;
+    publish_suffix("camera/secondary/enabled",
+                   mqtt_state.video_secondary_enabled ? "ON" : "OFF", 1);
+    if (changed && mqtt_state.enabled && mqtt_state.connected) {
+        /* Show or remove the "Show Hall Camera" button immediately. */
+        publish_secondary_camera_button_config();
+    }
+}
+
+void mqtt_publish_video_secondary_max_ms(int max_ms) {
+    char value[32];
+
+    mqtt_state.video_secondary_max_ms = config_clamp_video_secondary_max_ms(max_ms);
+    snprintf(value, sizeof(value), "%d", mqtt_state.video_secondary_max_ms);
+    publish_suffix("camera/secondary/max_ms", value, 1);
 }
 
 void mqtt_publish_outgoing_call_target(const char* target_uri) {
@@ -1770,6 +1866,55 @@ static void handle_mqtt_message(const char* topic, const char* payload, int reta
         return;
     }
 
+    /* Secondary camera settings: retained (replayed) like other settings. */
+    topic_path(expected, sizeof(expected), "camera/secondary/enabled/set");
+    if (strcmp(topic, expected) == 0) {
+        if (payload_is_on(payload) && mqtt_state.callbacks.set_video_secondary_enabled) {
+            mqtt_state.callbacks.set_video_secondary_enabled(1, mqtt_state.user_data);
+        } else if (payload_is_off(payload) &&
+                   mqtt_state.callbacks.set_video_secondary_enabled) {
+            mqtt_state.callbacks.set_video_secondary_enabled(0, mqtt_state.user_data);
+        }
+        return;
+    }
+
+    topic_path(expected, sizeof(expected), "camera/secondary/max_ms/set");
+    if (strcmp(topic, expected) == 0) {
+        if (parse_int_payload(payload, &int_value) == 0 &&
+            mqtt_state.callbacks.set_video_secondary_max_ms) {
+            mqtt_state.callbacks.set_video_secondary_max_ms(int_value, mqtt_state.user_data);
+        }
+        return;
+    }
+
+    topic_path(expected, sizeof(expected), "camera/secondary/set");
+    if (strcmp(topic, expected) == 0) {
+        /*
+         * Never act on a retained command: a stale retained PRESS would
+         * otherwise switch the building line every time the daemon reconnects.
+         * Payload: ON/PRESS/1 = configured maximum, or a duration in ms.
+         */
+        if (retain) {
+            log_ignored_retained_command(topic);
+            return;
+        }
+        if (!mqtt_state.callbacks.request_secondary_camera) {
+            return;
+        }
+        if (payload_is_on(payload)) {
+            printf("%s: secondary camera command received\n", MQTT_FILE);
+            mqtt_state.callbacks.request_secondary_camera(0, mqtt_state.user_data);
+        } else if (parse_int_payload(payload, &int_value) == 0 && int_value > 0) {
+            printf("%s: secondary camera command received duration_ms=%d\n",
+                   MQTT_FILE, int_value);
+            mqtt_state.callbacks.request_secondary_camera(int_value,
+                                                          mqtt_state.user_data);
+        } else {
+            printf("%s: ignored invalid secondary camera payload\n", MQTT_FILE);
+        }
+        return;
+    }
+
     topic_path(expected, sizeof(expected), "developer/simulate_ding/set");
     if (strcmp(topic, expected) == 0) {
         if (retain) {
@@ -2039,6 +2184,10 @@ static int mqtt_subscribe_topics(void) {
     static const char* command_suffixes[] = {
         "door/open/set",
         "f1/trigger/set",
+        "camera/secondary/set",
+        "camera/secondary/enabled/set",
+        "camera/secondary/max_ms/set",
+        "call/hangup_on_door_unlock/set",
         "system/reboot/set",
         "developer/mode/set",
         "developer/simulate_ding/set",
@@ -2049,7 +2198,6 @@ static int mqtt_subscribe_topics(void) {
         "rtsp/enabled/set",
         "video/bitrate_kbps/set",
         "call/outgoing_enabled/set",
-        "call/hangup_on_door_unlock/set",
         "call/target_uri/set",
         "call/timeout_seconds/set",
         "call_forward/enabled/set",
@@ -2194,6 +2342,11 @@ static void* mqtt_thread_func(void* arg) {
         mqtt_publish_video_bitrate(mqtt_state.video_bitrate_kbps);
         mqtt_publish_sip_outgoing_call_enabled(mqtt_state.sip_outgoing_call_enabled);
         mqtt_publish_hangup_on_door_unlock(mqtt_state.hangup_on_door_unlock);
+        publish_suffix("camera/secondary/enabled",
+                       mqtt_state.video_secondary_enabled ? "ON" : "OFF", 1);
+        mqtt_publish_video_secondary_max_ms(mqtt_state.video_secondary_max_ms);
+        mqtt_publish_secondary_camera(mqtt_state.secondary_camera_active,
+                                      mqtt_state.secondary_camera_reason);
         mqtt_publish_outgoing_call_target(mqtt_state.outgoing_call_target);
         mqtt_publish_outgoing_call_timeout(mqtt_state.outgoing_call_timeout);
         mqtt_publish_ring_snapshot_delay(mqtt_state.ring_snapshot_delay_ms);
@@ -2265,6 +2418,12 @@ int mqtt_init(const wibox_config_t* app_config, const char* local_ip,
     mqtt_state.video_bitrate_kbps = app_config->video_bitrate_kbps;
     mqtt_state.sip_outgoing_call_enabled = app_config->sip_outgoing_call_enabled ? 1 : 0;
     mqtt_state.hangup_on_door_unlock = app_config->hangup_on_door_unlock ? 1 : 0;
+    mqtt_state.video_secondary_enabled = app_config->video_secondary_enabled ? 1 : 0;
+    mqtt_state.video_secondary_max_ms =
+        config_clamp_video_secondary_max_ms(app_config->video_secondary_max_ms);
+    mqtt_state.secondary_camera_active = 0;
+    snprintf(mqtt_state.secondary_camera_reason,
+             sizeof(mqtt_state.secondary_camera_reason), "idle");
     strncpy(mqtt_state.outgoing_call_target, app_config->outgoing_call_target,
             sizeof(mqtt_state.outgoing_call_target) - 1);
     mqtt_state.outgoing_call_timeout = app_config->outgoing_call_timeout;

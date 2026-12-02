@@ -9,6 +9,9 @@ All codes start with hex `FB` and end with a CRC code. Sofia app outputs it as `
 Given code `FB 20 00`, CRC last value = `B + 20 + 00` = `0x2B`.
 `uCrc = 326, 43`
 
+In short: `crc = (0x0B + cmd + arg) & 0xFF`. The daemon's TX table in
+`src/sip_media/intercom.c` is checked against this rule by `make test-intercom`.
+
 | Code | Direction | Name | Description |
 |------|-----------|------|-------------|
 | `FB 00 00 FF` | in | unknown | Unknown, appeared after closing call. |
@@ -21,6 +24,7 @@ Given code `FB 20 00`, CRC last value = `B + 20 + 00` = `0x2B`.
 | `FB 13 01 1F` | in | HANG_UP 0x01 | Received when opening door / StartStreamReader? |
 | `FB 14 00 1F` | out | StopStreamReader | End intercom call. |
 | `FB 14 01 20` | in/out | StartStreamReader | Start a door call. Received after call, success? Additional params. chn = 1, stream = 1 |
+| `FB 14 11 30` | in/out | START_CALL_PANEL2 | Open intercom channel 2 ("PANEL2"), decoded from stock Sofia `CUart::OpenDoorBell(chn = 2)`. **Unverified on hardware**: it is not known whether it switches the video of an already open line or starts a new channel-2 call. Sent only by the opt-in secondary (hall) camera feature while the line is already open, and always followed by `FB 14 01 20` (revert) or `FB 14 00 1F` (stop). See `docs/sip_media.md`. |
 | `FB 15 00 20` | out | CallGuard | Action to call guard. |
 | `FB 15 03 23` | in | CallGuard_Error_2 | Guardian not available. |
 | `FB 16 00 21` | in | MCU_STATE 0x00 | unknown, appears after init |
@@ -37,6 +41,9 @@ Given code `FB 20 00`, CRC last value = `B + 20 + 00` = `0x2B`.
 | `FB 24 01 30` | in | CMD_DOWN_LONG 0x01 | Physical WiFi long-press stage 1, observed on GK7102S hardware. |
 | `FB 24 02 31` | in | CMD_DOWN_LONG 0x02 | Long-press completion, observed about 3 seconds after stage 1. The custom daemon requires the ordered pair within 10 seconds before requesting AP mode. |
 | `FB 26 00 31` | in | CMD_FAC_SSID_POSTFIX 0x00 | Unknown, received on booting new version B013. |
+
+The daemon deliberately does not implement or expose any channel-2 (PANEL2)
+door unlock command. Only the main door relay (`FB 12 01 1E`) is supported.
 
 Other unknown found:
 

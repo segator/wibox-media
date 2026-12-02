@@ -104,6 +104,15 @@ static pthread_mutex_t reboot_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int reboot_requested = 0;
 static pthread_mutex_t intercom_command_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t intercom_reopen_state_mutex = PTHREAD_MUTEX_INITIALIZER;
+/*
+ * Secondary (hall) camera state. Lock order: intercom_command_mutex (when
+ * needed) before secondary_camera_mutex. The generation counter invalidates a
+ * pending revert whenever the line closes or the revert already ran.
+ */
+static pthread_mutex_t secondary_camera_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int secondary_camera_active = 0;
+static unsigned int secondary_camera_generation = 0;
+#define SECONDARY_CAMERA_REVERT_POLL_MS 50
 static long long intercom_last_close_ms = 0;
 static char intercom_last_close_reason[64] = "none";
 static char local_ip_addr[64] = "0.0.0.0";
@@ -327,6 +336,13 @@ static void unlock_door(const char* source);
 static int ensure_intercom_call_open(const char* reason);
 static void clear_intercom_call_state(const char* reason);
 static int close_intercom_call(const char* reason);
+static int request_secondary_camera(int duration_ms, const char* source);
+static int secondary_camera_revert(unsigned int generation, const char* reason);
+static void secondary_camera_cancel(const char* reason);
+static int secondary_camera_is_active(void);
+static void mqtt_request_secondary_camera_callback(int duration_ms, void* user_data);
+static void mqtt_set_video_secondary_enabled_callback(int enabled, void* user_data);
+static void mqtt_set_video_secondary_max_ms_callback(int max_ms, void* user_data);
 static void mqtt_open_door_callback(void* user_data);
 static void mqtt_trigger_f1_callback(void* user_data);
 static void mqtt_reboot_device_callback(void* user_data);
@@ -1706,6 +1722,8 @@ static void clear_intercom_call_state(const char* reason) {
               reason ? reason : "unknown"));
     simulated_ding_panel_context_active = 0;
     set_call_active_status(PJ_FALSE);
+    /* The line is closed: a pending PANEL2 revert must never send START. */
+    secondary_camera_cancel(reason);
     mqtt_publish_call_active(0);
     prometheus_set_call_active(0);
 }
@@ -1727,6 +1745,238 @@ static int close_intercom_call(const char* reason) {
     return rc == 0 ? 0 : -1;
 }
 
+/*
+ * Secondary (hall) camera on intercom channel 2.
+ *
+ * Stock Sofia opens channel 2 ("PANEL2") with FB 14 11 30. Whether that frame
+ * switches the video of an already open line or starts a new channel-2 call is
+ * UNVERIFIED on hardware, so this path is opt-in and deliberately narrow:
+ *   - it only acts while the panel line is already open (call_active),
+ *   - it never opens the line by itself,
+ *   - it is time-limited (video_secondary_max_ms, at most 15 s),
+ *   - it always reverts with START_CALL (FB 14 01 20) while the line is still
+ *     open, or relies on the normal STOP_CALL when the line closes first, in
+ *     which case the pending revert is cancelled and never sends START.
+ */
+static int secondary_camera_is_active(void) {
+    int active;
+
+    pthread_mutex_lock(&secondary_camera_mutex);
+    active = secondary_camera_active;
+    pthread_mutex_unlock(&secondary_camera_mutex);
+    return active;
+}
+
+static void secondary_camera_refuse(const char* reason, int still_active) {
+    char state_reason[64];
+
+    snprintf(state_reason, sizeof(state_reason), "refused:%s",
+             reason ? reason : "unknown");
+    PJ_LOG(2,(THIS_FILE, "Secondary camera request refused reason=%s",
+              reason ? reason : "unknown"));
+    mqtt_publish_secondary_camera(still_active, state_reason);
+    prometheus_inc_secondary_camera_refused();
+}
+
+static void secondary_camera_cancel(const char* reason) {
+    int was_active;
+
+    pthread_mutex_lock(&secondary_camera_mutex);
+    was_active = secondary_camera_active;
+    secondary_camera_active = 0;
+    secondary_camera_generation++;
+    pthread_mutex_unlock(&secondary_camera_mutex);
+
+    if (was_active) {
+        PJ_LOG(3,(THIS_FILE,
+                  "Secondary camera cancelled - line closed reason=%s",
+                  reason ? reason : "unknown"));
+        mqtt_publish_secondary_camera(0, "line_closed");
+    }
+}
+
+/*
+ * Returns 1 when START_CALL was sent to return to the main panel, 0 when the
+ * revert was stale (cancelled/already done) or the line was no longer open,
+ * -1 when the UART write failed.
+ */
+static int secondary_camera_revert(unsigned int generation, const char* reason) {
+    int line_open = 0;
+    int rc = 0;
+
+    pthread_mutex_lock(&intercom_command_mutex);
+    pthread_mutex_lock(&secondary_camera_mutex);
+    if (!secondary_camera_active || secondary_camera_generation != generation) {
+        pthread_mutex_unlock(&secondary_camera_mutex);
+        pthread_mutex_unlock(&intercom_command_mutex);
+        return 0;
+    }
+    secondary_camera_active = 0;
+    secondary_camera_generation++;
+    line_open = get_call_active_status();
+    if (line_open) {
+        mute_audio_input_for_ms(app_config.audio_line_mute_ms, "secondary-camera-revert");
+        rc = intercom_send_command(INTERCOM_CMD_START_CALL) == 0 ? 1 : -1;
+    }
+    pthread_mutex_unlock(&secondary_camera_mutex);
+    pthread_mutex_unlock(&intercom_command_mutex);
+
+    if (rc > 0) {
+        PJ_LOG(3,(THIS_FILE, "Secondary camera reverted to main panel reason=%s",
+                  reason ? reason : "unknown"));
+        mqtt_publish_secondary_camera(0, "reverted");
+        force_video_worker_idr("secondary-camera-revert");
+    } else if (rc < 0) {
+        PJ_LOG(1,(THIS_FILE,
+                  "Secondary camera revert FAILED to send START_CALL reason=%s; "
+                  "the line stays on PANEL2 until the call ends (STOP_CALL)",
+                  reason ? reason : "unknown"));
+        mqtt_publish_secondary_camera(0, "revert_failed");
+    } else {
+        PJ_LOG(3,(THIS_FILE,
+                  "Secondary camera revert skipped - line already closed reason=%s",
+                  reason ? reason : "unknown"));
+        mqtt_publish_secondary_camera(0, "line_closed");
+    }
+    return rc;
+}
+
+typedef struct {
+    unsigned int generation;
+    int duration_ms;
+} secondary_camera_revert_request_t;
+
+static void* secondary_camera_revert_thread_func(void* arg) {
+    secondary_camera_revert_request_t request = *(secondary_camera_revert_request_t*)arg;
+    int waited_ms = 0;
+    int current;
+
+    free(arg);
+    while (waited_ms < request.duration_ms) {
+        int step = request.duration_ms - waited_ms;
+        if (step > SECONDARY_CAMERA_REVERT_POLL_MS) {
+            step = SECONDARY_CAMERA_REVERT_POLL_MS;
+        }
+        usleep((unsigned int)step * 1000U);
+        waited_ms += step;
+
+        pthread_mutex_lock(&secondary_camera_mutex);
+        current = secondary_camera_active &&
+                  secondary_camera_generation == request.generation;
+        pthread_mutex_unlock(&secondary_camera_mutex);
+        if (!current) {
+            return NULL; /* cancelled by line close: nothing to send */
+        }
+    }
+
+    if (!ensure_pj_thread_registered("secondary_camera")) {
+        return NULL;
+    }
+    secondary_camera_revert(request.generation, "timeout");
+    return NULL;
+}
+
+/*
+ * Returns 1 when the PANEL2 frame was sent and a revert was scheduled,
+ * 0 when the request was refused, -1 on UART failure.
+ */
+static int request_secondary_camera(int duration_ms, const char* source) {
+    secondary_camera_revert_request_t* request;
+    pthread_t thread;
+    unsigned int generation;
+    int effective_ms;
+
+    if (!app_config.video_secondary_enabled) {
+        secondary_camera_refuse("disabled", 0);
+        return 0;
+    }
+    effective_ms = clamp_secondary_camera_duration_ms(duration_ms,
+                                                      app_config.video_secondary_max_ms);
+
+    pthread_mutex_lock(&intercom_command_mutex);
+    if (!get_call_active_status()) {
+        pthread_mutex_unlock(&intercom_command_mutex);
+        secondary_camera_refuse("line_not_open", 0);
+        return 0;
+    }
+    pthread_mutex_lock(&secondary_camera_mutex);
+    if (secondary_camera_active) {
+        pthread_mutex_unlock(&secondary_camera_mutex);
+        pthread_mutex_unlock(&intercom_command_mutex);
+        secondary_camera_refuse("already_active", 1);
+        return 0;
+    }
+    mute_audio_input_for_ms(app_config.audio_line_mute_ms, "secondary-camera");
+    if (intercom_send_command(INTERCOM_CMD_START_CALL_PANEL2) != 0) {
+        pthread_mutex_unlock(&secondary_camera_mutex);
+        pthread_mutex_unlock(&intercom_command_mutex);
+        secondary_camera_refuse("uart_error", 0);
+        return -1;
+    }
+    secondary_camera_active = 1;
+    generation = ++secondary_camera_generation;
+    pthread_mutex_unlock(&secondary_camera_mutex);
+    pthread_mutex_unlock(&intercom_command_mutex);
+
+    PJ_LOG(3,(THIS_FILE,
+              "Secondary camera ON (PANEL2) for %d ms source=%s - UNVERIFIED command",
+              effective_ms, source ? source : "unknown"));
+    mqtt_publish_secondary_camera(1, "active");
+    prometheus_inc_secondary_camera_switch();
+    force_video_worker_idr("secondary-camera");
+
+    request = calloc(1, sizeof(*request));
+    if (request) {
+        request->generation = generation;
+        request->duration_ms = effective_ms;
+        if (pthread_create(&thread, NULL, secondary_camera_revert_thread_func,
+                           request) == 0) {
+            pthread_detach(thread);
+            return 1;
+        }
+        free(request);
+    }
+    /* Could not schedule the revert: restore the main panel immediately. */
+    PJ_LOG(2,(THIS_FILE, "Secondary camera revert scheduling failed - reverting now"));
+    secondary_camera_revert(generation, "schedule-failed");
+    return 1;
+}
+
+static void mqtt_request_secondary_camera_callback(int duration_ms, void* user_data) {
+    (void)user_data;
+    request_secondary_camera(duration_ms, "mqtt");
+}
+
+static void mqtt_set_video_secondary_enabled_callback(int enabled, void* user_data) {
+    unsigned int generation;
+    int active;
+    (void)user_data;
+
+    app_config.video_secondary_enabled = enabled ? 1 : 0;
+    printf("MQTT video_secondary_enabled set to %d\n", app_config.video_secondary_enabled);
+    mqtt_publish_video_secondary_enabled(app_config.video_secondary_enabled);
+    if (app_config.video_secondary_enabled) {
+        return;
+    }
+
+    /* Disabling while switched: restore the main panel right away. */
+    pthread_mutex_lock(&secondary_camera_mutex);
+    active = secondary_camera_active;
+    generation = secondary_camera_generation;
+    pthread_mutex_unlock(&secondary_camera_mutex);
+    if (active) {
+        secondary_camera_revert(generation, "disabled");
+    }
+}
+
+static void mqtt_set_video_secondary_max_ms_callback(int max_ms, void* user_data) {
+    (void)user_data;
+
+    /* Applies to the next request; an active switch keeps its deadline. */
+    app_config.video_secondary_max_ms = config_clamp_video_secondary_max_ms(max_ms);
+    printf("MQTT video_secondary_max_ms set to %d\n", app_config.video_secondary_max_ms);
+    mqtt_publish_video_secondary_max_ms(app_config.video_secondary_max_ms);
+}
 
 static void mqtt_open_door_callback(void* user_data) {
     int started_panel_context;
@@ -2741,6 +2991,11 @@ static void handle_uart_frame(const unsigned char frame[4]) {
     case UART_CODE_MCU_STATE_0:
     case UART_CODE_MCU_STATE_1:
         break;
+    case UART_CODE_START_CALL_PANEL2:
+        /* Observation only: never changes the line state. */
+        PJ_LOG(3,(THIS_FILE, "Intercom reported PANEL2 channel (secondary_active=%d)",
+                  secondary_camera_is_active()));
+        break;
     case UART_CODE_CMD_DOWN_LONG_1:
         wifi_button_long_started_ms = now_ms();
         PJ_LOG(3,(THIS_FILE, "Physical WiFi button long-press stage 1 received"));
@@ -3572,6 +3827,9 @@ int main(int argc, char *argv[]) {
         mqtt_set_hangup_on_door_unlock_delay_ms_callback;
     mqtt_callbacks.set_developer_simulated_ding_opens_panel =
         mqtt_set_developer_simulated_ding_opens_panel_callback;
+    mqtt_callbacks.request_secondary_camera = mqtt_request_secondary_camera_callback;
+    mqtt_callbacks.set_video_secondary_enabled = mqtt_set_video_secondary_enabled_callback;
+    mqtt_callbacks.set_video_secondary_max_ms = mqtt_set_video_secondary_max_ms_callback;
     mqtt_init(&app_config, local_ip, &mqtt_callbacks, NULL);
     if (app_config.prometheus_enabled && prometheus_start(app_config.prometheus_port) < 0) {
         printf("Warning: Failed to start Prometheus exporter\n");

@@ -85,7 +85,15 @@ def send_initial_commands(conn):
                          retain=True))
     conn.sendall(publish("wibox/test/developer/simulated_ding_opens_panel/set", "ON",
                          retain=True))
+    # Settings are replayed from retained messages, like the other HA settings.
+    conn.sendall(publish("wibox/test/camera/secondary/max_ms/set", "7000", retain=True))
+    conn.sendall(publish("wibox/test/camera/secondary/set", "PRESS", retain=True))
     conn.sendall(publish("wibox/test/f1/trigger/set", "PRESS"))
+    conn.sendall(publish("wibox/test/camera/secondary/set", "PRESS"))
+    conn.sendall(publish("wibox/test/camera/secondary/set", "OFF"))
+    conn.sendall(publish("wibox/test/camera/secondary/set", "not-a-number"))
+    conn.sendall(publish("wibox/test/camera/secondary/set", "-5"))
+    conn.sendall(publish("wibox/test/camera/secondary/set", "2500"))
     conn.sendall(publish("wibox/test/snapshot/take/set", "PRESS"))
     conn.sendall(publish("wibox/test/door/open/set", "PRESS"))
     conn.sendall(publish("wibox/test/developer/simulate_ding/set", "PRESS"))
@@ -99,21 +107,12 @@ def send_initial_commands(conn):
     conn.sendall(publish("wibox/test/call/outgoing_enabled/set", "OFF"))
     conn.sendall(publish("wibox/test/call/target_uri/set", "sip:3000@example.test"))
     conn.sendall(publish("wibox/test/video/bitrate_kbps/set", "not-a-number"))
+    # Disable last so the secondary-camera command checks above still run.
+    conn.sendall(publish("wibox/test/camera/secondary/enabled/set", "OFF", retain=True))
     conn.sendall(publish("wibox/test", "CONFIG"))
 
 
-def parse_subscribe(payload):
-    topics = []
-    pos = 2  # packet identifier
-    while pos + 2 <= len(payload):
-        length = struct.unpack("!H", payload[pos:pos + 2])[0]
-        pos += 2
-        topics.append(payload[pos:pos + length].decode(errors="replace"))
-        pos += length + 1  # requested QoS
-    return topics
-
-
-SUBSCRIBED = []
+subscribed_topics = set()
 
 
 def handle_connection(conn, session_index, published, retained_topics,
@@ -130,7 +129,11 @@ def handle_connection(conn, session_index, published, retained_topics,
         broker_errors.append(f"session {session_index}: missing SUBSCRIBE")
         return
     packet_id = payload[:2]
-    SUBSCRIBED.extend(parse_subscribe(payload))
+    pos = 2
+    while pos + 2 <= len(payload):
+        topic_len = struct.unpack("!H", payload[pos:pos + 2])[0]
+        subscribed_topics.add(payload[pos + 2:pos + 2 + topic_len].decode(errors="replace"))
+        pos += 2 + topic_len + 1
     conn.sendall(packet(0x90, packet_id + b"\x00\x00"))
 
     deadline = time.time() + 10
@@ -222,21 +225,6 @@ def main():
         return 1
     if broker_errors:
         print("; ".join(broker_errors), file=sys.stderr)
-        return 1
-    # Every command topic advertised to Home Assistant must be subscribed,
-    # otherwise the entity silently does nothing (hangup_on_door_unlock bug).
-    command_topics = set()
-    for topic, payload in published:
-        if topic.startswith("homeassistant/") and payload:
-            try:
-                config = json.loads(payload)
-            except ValueError:
-                continue
-            if config.get("command_topic"):
-                command_topics.add(config["command_topic"])
-    missing = sorted(command_topics - set(SUBSCRIBED))
-    if not command_topics or missing:
-        print(f"discovery command topics not subscribed: {missing}", file=sys.stderr)
         return 1
     for topic, value in (("wibox/test/sip/allowed_peers", "198.51.100.13"),
                          ("wibox/test/sip/incoming_enabled", "OFF"),
@@ -339,6 +327,72 @@ def main():
         return 1
     if not any(topic.endswith("_f1_function/config") for topic, _ in published):
         print("missing F1 function Home Assistant discovery publish", file=sys.stderr)
+        return 1
+    # Every published command topic must be subscribed (hangup_on_door_unlock
+    # was once published but never subscribed).
+    for expected_topic in ("wibox/test/camera/secondary/set",
+                           "wibox/test/camera/secondary/enabled/set",
+                           "wibox/test/camera/secondary/max_ms/set",
+                           "wibox/test/call/hangup_on_door_unlock/set"):
+        if expected_topic not in subscribed_topics:
+            print(f"command topic not subscribed: {expected_topic}", file=sys.stderr)
+            return 1
+    for topic, payload in published:
+        if topic.startswith("homeassistant/") and payload:
+            try:
+                command_topic = json.loads(payload).get("command_topic")
+            except ValueError:
+                continue
+            if command_topic and command_topic not in subscribed_topics:
+                print(f"discovered command topic not subscribed: {command_topic}",
+                      file=sys.stderr)
+                return 1
+    if not any(topic == "homeassistant/switch/wibox_test_secondary_camera_enabled/config" and
+               '"command_topic":"wibox/test/camera/secondary/enabled/set"' in payload
+               for topic, payload in published):
+        print("missing secondary camera enabled switch discovery", file=sys.stderr)
+        return 1
+    if not any(topic == "homeassistant/number/wibox_test_secondary_camera_max_ms/config" and
+               '"min":1000,"max":15000' in payload
+               for topic, payload in published):
+        print("missing secondary camera duration number discovery", file=sys.stderr)
+        return 1
+    if ("wibox/test/camera/secondary/enabled", "ON") not in published or \
+       ("wibox/test/camera/secondary/enabled", "OFF") not in published or \
+       ("wibox/test/camera/secondary/max_ms", "5000") not in published or \
+       ("wibox/test/camera/secondary/max_ms", "7000") not in published:
+        print("missing secondary camera settings state publishes", file=sys.stderr)
+        return 1
+    if ("homeassistant/button/wibox_test_secondary_camera/config", "") not in published:
+        print("disabling did not clear the hall camera button discovery", file=sys.stderr)
+        return 1
+    if ("wibox/test/call/hangup_on_door_unlock", "OFF") not in published:
+        print("hangup_on_door_unlock command was not applied", file=sys.stderr)
+        return 1
+    if not any(topic == "homeassistant/button/wibox_test_secondary_camera/config" and
+               '"name":"Show Hall Camera"' in payload and
+               '"command_topic":"wibox/test/camera/secondary/set"' in payload and
+               '"payload_press":"PRESS"' in payload
+               for topic, payload in published):
+        print("missing secondary camera button discovery publish", file=sys.stderr)
+        return 1
+    if ("wibox/test/camera/secondary", "OFF") not in published or \
+       ("wibox/test/camera/secondary/reason", "idle") not in published:
+        print("missing initial secondary camera state", file=sys.stderr)
+        return 1
+    if ("wibox/test/camera/secondary", "ON") not in published or \
+       ("wibox/test/camera/secondary/reason", "active") not in published:
+        print("missing active secondary camera state", file=sys.stderr)
+        return 1
+    if ("wibox/test/camera/secondary/reason", "refused:line_not_open") not in published:
+        print("missing secondary camera refusal reason", file=sys.stderr)
+        return 1
+    if "wibox/test/camera/secondary" not in retained_topics:
+        print("secondary camera state must be retained", file=sys.stderr)
+        return 1
+    if not any(topic.endswith("_uart_event/config") and "start_call_panel2" in payload
+               for topic, payload in published):
+        print("missing PANEL2 UART event type in discovery", file=sys.stderr)
         return 1
     if not any(topic.endswith("_take_snapshot/config") for topic, _ in published):
         print("missing snapshot button Home Assistant discovery publish", file=sys.stderr)

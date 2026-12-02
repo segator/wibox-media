@@ -71,6 +71,8 @@ Newer versions should also be treated as serial-only until proven otherwise.
 4. Add the discovered MQTT device in Home Assistant. Normal daily control is
    through Home Assistant: media state, open door, take snapshot,
    video enable/disable and firmware update buttons.
+   For an Apple Home doorbell instead of a SIP client, follow
+   [HomeKit via Scrypted](docs/homekit_scrypted.md).
 5. If real doorbell calls do not arrive but manual `DING` tests work, check the
    call-forward LED and PB2/VDS address programming in
    [Doorbell Call Troubleshooting](docs/getting_started.md#10-doorbell-call-troubleshooting).
@@ -159,6 +161,8 @@ per call.
 - [Recovery](docs/recovery.md): SSH, shell and U-Boot recovery paths.
 - [Serial TTL](docs/serial_ttl.md): wiring and U-Boot entry.
 - [Runtime](docs/sip_media.md): SIP, media, MQTT, local test API and metrics.
+- [HomeKit via Scrypted](docs/homekit_scrypted.md): alternative to the SIP
+  route; Apple Home doorbell with live video, talk-back and door lock.
 - [Firmware Updates](docs/updates.md): Home Assistant and terminal update flow.
 - [Architecture](docs/architecture.md): current boot/runtime layout.
 - [Hardware Reference](docs/system.md): flash layout, boot notes and serial
