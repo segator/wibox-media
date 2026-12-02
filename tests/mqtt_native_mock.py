@@ -407,6 +407,8 @@ def main():
         "rtsp_backchannel_requires_line": "config",
         "audio_silence_recovery_enabled": "config",
         "audio_silence_reboot_enabled": "config",
+        "main_camera": None,
+        "monitor_enabled": "config", "monitor_max_seconds": "config",
     }
     discovered = {}
     for topic, payload in published:
