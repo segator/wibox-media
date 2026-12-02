@@ -31,6 +31,9 @@ typedef struct {
     int block_after_hangup_ms;
     int door_hangup_delay_ms;
     int sim_ding_opens_panel;
+    int int_setting_count;
+    int vds_write_count;
+    int vds_last_write;
 } harness_state_t;
 
 static void on_secondary_enabled(int enabled, void* user_data) {
@@ -94,6 +97,20 @@ static void on_sim_ding_opens_panel(int enabled, void* user_data) {
     state->sim_ding_opens_panel = enabled;
     mqtt_publish_developer_simulated_ding_opens_panel(enabled);
     printf("CALLBACK developer_simulated_ding_opens_panel=%d\n", enabled);
+}
+
+static void on_int_setting(const char* key, int value, void* user_data) {
+    harness_state_t* state = (harness_state_t*)user_data;
+    state->int_setting_count++;
+    mqtt_publish_int_setting(key, value);
+    printf("CALLBACK int_setting %s=%d\n", key, value);
+}
+
+static void on_vds_address(int address, void* user_data) {
+    harness_state_t* state = (harness_state_t*)user_data;
+    state->vds_write_count++;
+    state->vds_last_write = address;
+    printf("CALLBACK vds_address=%d\n", address);
 }
 
 static int settings_ok(const harness_state_t* state) {
@@ -275,6 +292,8 @@ int main(void) {
     callbacks.request_secondary_camera = on_request_secondary_camera;
     callbacks.set_video_secondary_enabled = on_secondary_enabled;
     callbacks.set_video_secondary_max_ms = on_secondary_max_ms;
+    callbacks.set_int_setting = on_int_setting;
+    callbacks.set_vds_address = on_vds_address;
 
     if (mqtt_init(&config, "127.0.0.1", &callbacks, &state) != 0) {
         return 2;
@@ -296,6 +315,8 @@ int main(void) {
                            state.simulate_handset_count != 1 ||
                            state.sip_outgoing_enabled != 0 ||
                            !settings_ok(&state) ||
+                           state.int_setting_count < 2 ||
+                           state.vds_write_count < 1 ||
                            state.secondary_count != 2 ||
                            state.secondary_enabled != 0 ||
                            state.secondary_max_ms != 7000 ||

@@ -54,6 +54,30 @@ rtsp_auth_pass=
 video_secondary_enabled=0
 video_secondary_max_ms=5000
 
+# Open the VDS bus line (Fermax auto switch-on, START_CALL) while RTSP clients
+# are connected. OFF by default: while the line is held the street panel gets
+# a busy tone and doorbell calls do not happen at all (docs/coexistence.md).
+# Never enable it with a 24/7 consumer (Scrypted, NVR, go2rtc always-on).
+rtsp_intercom_line_enabled=0
+# Safety cap: never hold the VDS bus for longer than this, however long a client
+# stays connected (0 disables the cap). On reaching it the line is released and
+# not reopened until every client has disconnected, so a forgotten dashboard
+# card cannot sit on a shared bus forever.
+rtsp_intercom_line_max_seconds=180
+# ONVIF audio backchannel (sendonly PCMA, trackID=2) for go2rtc two-way audio.
+# Only offered to clients that ask for it (ONVIF Require header or go2rtc).
+# It never opens the building line. With requires_line=1 the audio is played
+# only while the line is already open (a call, or the opt-in line hold above);
+# a SIP call's own audio always takes priority.
+rtsp_backchannel_enabled=1
+rtsp_backchannel_requires_line=1
+
+# Health: restart the audio engine when the capture stays digitally silent for
+# 20 s while RTSP listeners are connected. Reboot is opt-in and never happens
+# during a call or while the intercom line is open.
+audio_silence_recovery_enabled=1
+audio_silence_reboot_enabled=0
+
 # Snapshot Configuration
 ring_snapshot_delay_ms=2000
 

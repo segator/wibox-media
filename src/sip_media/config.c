@@ -72,6 +72,12 @@ void config_init_defaults(wibox_config_t* config) {
     config->rtsp_port = 8554;
     config->rtsp_auth_user[0] = '\0';
     config->rtsp_auth_pass[0] = '\0';
+    config->rtsp_intercom_line_enabled = 0;  /* off: never occupy the shared bus by default */
+    config->rtsp_intercom_line_max_seconds = 180;
+    config->rtsp_backchannel_enabled = 1;
+    config->rtsp_backchannel_requires_line = 1;
+    config->audio_silence_recovery_enabled = 1;
+    config->audio_silence_reboot_enabled = 0;
 
     // Pipe Configuration
     strcpy(config->sip_listen_pipe, "/tmp/pipe_sip");
@@ -142,10 +148,13 @@ static int parse_config_line(const char* line, wibox_config_t* config) {
         return -1;
     }
 
-    // Split key and value
+    // Split key and value. Bounded copies: a long line (line_copy is 512) could
+    // otherwise strcpy more than key/value hold (256 each) and smash the stack.
     *equals_pos = '\0';
-    strcpy(key, trim_whitespace(trimmed));
-    strcpy(value, trim_whitespace(equals_pos + 1));
+    strncpy(key, trim_whitespace(trimmed), sizeof(key) - 1);
+    key[sizeof(key) - 1] = '\0';
+    strncpy(value, trim_whitespace(equals_pos + 1), sizeof(value) - 1);
+    value[sizeof(value) - 1] = '\0';
 
     // Remove quotes from value if present
     if ((value[0] == '"' && value[strlen(value)-1] == '"') ||
@@ -226,6 +235,23 @@ static int parse_config_line(const char* line, wibox_config_t* config) {
     } else if (strcmp(key, "rtsp_auth_pass") == 0) {
         strncpy(config->rtsp_auth_pass, value, sizeof(config->rtsp_auth_pass) - 1);
         config->rtsp_auth_pass[sizeof(config->rtsp_auth_pass) - 1] = '\0';
+    } else if (strcmp(key, "rtsp_intercom_line_enabled") == 0) {
+        config->rtsp_intercom_line_enabled = atoi(value) ? 1 : 0;
+    } else if (strcmp(key, "rtsp_intercom_line_max_seconds") == 0) {
+        config->rtsp_intercom_line_max_seconds = atoi(value);
+        if (config->rtsp_intercom_line_max_seconds < 0) {
+            config->rtsp_intercom_line_max_seconds = 0;
+        } else if (config->rtsp_intercom_line_max_seconds > 3600) {
+            config->rtsp_intercom_line_max_seconds = 3600;
+        }
+    } else if (strcmp(key, "rtsp_backchannel_enabled") == 0) {
+        config->rtsp_backchannel_enabled = atoi(value) ? 1 : 0;
+    } else if (strcmp(key, "rtsp_backchannel_requires_line") == 0) {
+        config->rtsp_backchannel_requires_line = atoi(value) ? 1 : 0;
+    } else if (strcmp(key, "audio_silence_recovery_enabled") == 0) {
+        config->audio_silence_recovery_enabled = atoi(value) ? 1 : 0;
+    } else if (strcmp(key, "audio_silence_reboot_enabled") == 0) {
+        config->audio_silence_reboot_enabled = atoi(value) ? 1 : 0;
     } else if (strcmp(key, "video_bridge_path") == 0) {
         return 0; /* legacy standalone video bridge config, ignored */
     } else if (strcmp(key, "audio_ai_pipe") == 0) {
@@ -403,6 +429,12 @@ void config_print(const wibox_config_t* config) {
     printf("rtsp_port = %d\n", config->rtsp_port);
     printf("rtsp_auth_user = %s\n", config->rtsp_auth_user);
     printf("rtsp_auth_pass = %s\n", config->rtsp_auth_pass[0] ? "[set]" : "");
+    printf("rtsp_intercom_line_enabled = %d\n", config->rtsp_intercom_line_enabled);
+    printf("rtsp_intercom_line_max_seconds = %d\n", config->rtsp_intercom_line_max_seconds);
+    printf("rtsp_backchannel_enabled = %d\n", config->rtsp_backchannel_enabled);
+    printf("rtsp_backchannel_requires_line = %d\n", config->rtsp_backchannel_requires_line);
+    printf("audio_silence_recovery_enabled = %d\n", config->audio_silence_recovery_enabled);
+    printf("audio_silence_reboot_enabled = %d\n", config->audio_silence_reboot_enabled);
     printf("sip_listen_pipe = %s\n", config->sip_listen_pipe);
     printf("ding_message = %s\n", config->ding_message);
     printf("serial_listener_enabled = %d\n", config->serial_listener_enabled);
