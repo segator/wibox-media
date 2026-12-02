@@ -337,8 +337,31 @@ share a name prefix (`SIP …`, `Call …`, `Video …`, `Audio …`, `Hall Came
 | --- | --- |
 | Controls | `Open Door`, `F1 Function`, `Take Snapshot`, `Show Hall Camera` (only with the hall camera enabled), `Show Street Camera` |
 | Sensors | `Media State` (`idle`, `ringing`, `established`), `Door Unlocked` pulse, `Snapshot` image |
-| Configuration | `SIP Allowed Peers`, `SIP Incoming Calls Enabled`, `SIP Incoming Requires Ring Within`, `SIP Incoming Blocked After Hang-up`, `SIP Outgoing Call Enabled`, `SIP Outgoing Call Target`, `SIP Outgoing Call Timeout`, `Call Forward Enabled`, `Call Hang Up on Door Unlock`, `Call Hang Up Delay After Door Unlock`, `Video Enabled`, `Video Bitrate`, `Video RTSP Enabled`, `Video RTSP Viewers Open Intercom Line`, `Video RTSP Intercom Line Max Hold`, `Video RTSP Audio Backchannel`, `Video RTSP Backchannel Requires Open Line`, `Audio Silence Recovery`, `Audio Silence Reboot`, `Snapshot Delay After Ring`, `Video Status Overlay`, `Video Status Overlay Connecting Duration`, `Video Status Overlay Idle Text`, `Video Status Overlay Connecting Text`, `Hall Camera Enabled (experimental)`, `Hall Camera Duration`, `Street Camera On Demand Enabled`, `Street Camera On Demand Duration`, `Developer Mode`, `Developer Simulate Ding`, `Developer Simulate Handset Answered`, `Developer Simulated DING Opens Panel`, `VDS Address Read`, `VDS Address Write Armed`, `VDS Address Write`, `Reboot Device`, `Firmware Update Install`, `Firmware Update Refresh` |
+| Configuration | `SIP Allowed Peers`, `SIP Incoming Calls Enabled`, `SIP Incoming Requires Ring Within`, `SIP Incoming Blocked After Hang-up`, `SIP Outgoing Call Enabled`, `SIP Outgoing Call Target`, `SIP Outgoing Call Timeout`, `Call Forward Enabled`, `Call Hang Up on Door Unlock`, `Call Hang Up Delay After Door Unlock`, `Video Enabled`, `Video Bitrate`, `Video RTSP Enabled`, `Video RTSP Viewers Open Intercom Line`, `Video RTSP Intercom Line Max Hold`, `Video RTSP Audio Backchannel`, `Video RTSP Backchannel Requires Open Line`, `Audio Silence Recovery`, `Audio Silence Reboot`, `Snapshot Delay After Ring`, `Video Status Overlay`, `Video Status Overlay Connecting Duration`, `Video Status Overlay Idle Text`, `Video Status Overlay Connecting Text`, `Hall Camera Enabled (experimental)`, `Hall Camera Duration`, `Street Camera On Demand Enabled`, `Street Camera On Demand Duration`, `Developer Mode`, `Developer Simulate Ding`, `Developer Simulate Handset Answered`, `Developer Simulated DING Opens Panel`, `VDS Address Read`, `VDS Address Write Armed`, `VDS Address Write`, `Reboot Device`, `Firmware Update Install`, `Firmware Update Refresh`, `Firmware Update Repository` |
 | Diagnostic | `Firmware Version`, `Firmware Commit`, `Firmware Build Timestamp`, `Firmware Update Available`, `Firmware Update Version`, `WiFi RSSI`, `Health`, `Health Detail`, `VDS Address`, `Call ID`, `Call Event`, `UART Event` |
+
+The entities are split over four Home Assistant devices. The main device,
+`WiBox <id>`, keeps the everyday ones: `Open Door`, `F1 Function`,
+`Show Hall Camera`, `Show Street Camera`, `Take Snapshot`, `Media State`,
+`Door Unlocked`, `Snapshot` and `Health`. The rest sit on three sub-devices
+linked to it (`via_device`), shown under "Connected devices":
+
+| Sub-device | Entities |
+| --- | --- |
+| `WiBox <id> SIP` | `SIP …`, `Call Forward Enabled`, `Call Hang Up …` |
+| `WiBox <id> Video` | `Video …` (RTSP, backchannel, bitrate, status overlay), `Audio Silence …`, `Hall Camera …` and `Street Camera …` settings, `Snapshot Delay After Ring` |
+| `WiBox <id> Maintenance` | `Developer …`, `Firmware …` (including `Firmware Update Repository`), `VDS …`, `Reboot Device`, `WiFi RSSI`, `Call ID`, `Call Event`, `UART Event`, `Health Detail` |
+
+The categories above still apply on each device. Only the device changes:
+`unique_id`, topics and names stay the same.
+
+`Firmware Update Repository` (Maintenance, configuration) sets
+`firmware_update_repo`. It accepts only `owner/repo` (no URL), and the
+repository must exist on GitHub (it does not need releases yet). The daemon
+asks the GitHub API (`firmware_update --repo-exists`, at most 10 s); a
+malformed, unknown (404) or unverifiable value (no network, rate limit, ...)
+is rejected and the previous one stays. An accepted value is saved to
+`sip_media.conf` and a firmware update check runs at once.
 
 The firmware update entities exist only when firmware updates are enabled.
 `VDS Address` is a sensor, and Home Assistant does not allow sensors under

@@ -48,6 +48,11 @@
 #ifndef WIFI_AP_REQUEST_PATH
 #define WIFI_AP_REQUEST_PATH "/mnt/mtd/wifi_ap_requested"
 #endif
+/* Present while the street-camera hold owns the line (see request_main_camera):
+ * a restart during a hold releases the line once at start-up. */
+#ifndef MONITOR_LINE_MARKER_PATH
+#define MONITOR_LINE_MARKER_PATH "/tmp/wibox-monitor-line"
+#endif
 
 #define RTP_PAYLOAD_DTMF 101    // Common DTMF payload type
 #define DTMF_EVENT_0     0
@@ -125,6 +130,8 @@ static unsigned int secondary_camera_generation = 0;
 static pthread_mutex_t monitor_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int monitor_active = 0;
 static unsigned int monitor_generation = 0;
+/* Config file the daemon loaded; HA-saved settings are written back to it. */
+static const char* app_config_path = CONFIG_FILE;
 /* Guards rtsp_line_opened_by_us. Lock order: rtsp_line_mutex before
  * intercom_command_mutex (taken inside ensure_intercom_call_open); nothing
  * acquires them the other way round. */
@@ -2006,7 +2013,6 @@ static int secondary_camera_revert(unsigned int generation, const char* reason) 
                   reason ? reason : "unknown"));
         mqtt_publish_secondary_camera(0, "reverted");
         force_video_worker_idr("secondary-camera-revert");
-        video_osd_notify_source_changed();
     } else {
         PJ_LOG(1,(THIS_FILE,
                   "Hall camera revert FAILED to send F1 OFF reason=%s; "
@@ -2100,7 +2106,7 @@ static int request_secondary_camera(int duration_ms, const char* source) {
     prometheus_inc_secondary_camera_switch();
     prometheus_inc_uart_f1();
     force_video_worker_idr("secondary-camera");
-    video_osd_notify_source_changed();   /* hall camera signal takes a moment */
+    /* No "connecting" text here: only real line opens show it. */
 
     request = calloc(1, sizeof(*request));
     if (request) {
@@ -2190,6 +2196,7 @@ static int monitor_take(int match_generation, unsigned int generation) {
         (!match_generation || monitor_generation == generation)) {
         monitor_active = 0;
         monitor_generation++;
+        unlink(MONITOR_LINE_MARKER_PATH);   /* the hold ended, however */
         taken = 1;
     }
     pthread_mutex_unlock(&monitor_mutex);
@@ -2242,6 +2249,25 @@ static int monitor_stop(const char* reason, const char* state_reason) {
     monitor_release_line(reason);
     mqtt_publish_main_camera(0, state_reason);
     return 1;
+}
+
+/*
+ * Start-up line recovery, once after UART init: F1 OFF so the hall camera
+ * relay never stays on across a restart, and STOP_CALL if a street-camera
+ * hold still owned the line when the previous daemon stopped.
+ */
+static void startup_line_recovery(void) {
+    if (intercom_send_command(INTERCOM_CMD_F1_OFF) != 0) {
+        PJ_LOG(2,(THIS_FILE, "Start-up F1 OFF failed"));
+    }
+    if (access(MONITOR_LINE_MARKER_PATH, F_OK) != 0) {
+        return;
+    }
+    if (!get_call_active_status() && !sip_calling_is_call_active()) {
+        PJ_LOG(3,(THIS_FILE, "Street camera hold left the line open - releasing it"));
+        close_intercom_call("startup-monitor-line");
+    }
+    unlink(MONITOR_LINE_MARKER_PATH);
 }
 
 typedef struct {
@@ -2330,6 +2356,13 @@ static int request_main_camera(int show, const char* source) {
 
     pthread_mutex_lock(&monitor_mutex);
     rc = monitor_active && monitor_generation == generation;
+    if (rc) {
+        /* The hold opened the line: remembered across a daemon restart. */
+        int fd = open(MONITOR_LINE_MARKER_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd >= 0) {
+            close(fd);
+        }
+    }
     pthread_mutex_unlock(&monitor_mutex);
     if (!rc) {
         /* Ended while START_CALL was going out (e.g. a ring): do not keep a
@@ -3300,6 +3333,51 @@ static void mqtt_set_text_setting_callback(const char* key, const char* value,
     video_osd_set_text(overlay, target);
     printf("MQTT %s set to '%s'\n", key, target);
     mqtt_publish_text_setting(key, target);
+}
+
+/*
+ * Firmware Update Repository (syntax already validated by mqtt.c; runs on its
+ * worker thread). The repository must exist on GitHub (releases are not
+ * required): firmware_update --repo-exists asks the API with the updater's
+ * own HTTPS client, bounded to 10 s. Not found or not verifiable: rejected,
+ * so a typo is never stored. Then saved to the config file firmware_update
+ * reads. Returns 0 when saved.
+ */
+#ifndef FIRMWARE_UPDATE_BIN
+#define FIRMWARE_UPDATE_BIN "/usr/bin/firmware_update"
+#endif
+#define FIRMWARE_REPO_NOT_FOUND_EXIT 3
+
+static int mqtt_set_firmware_update_repo_callback(const char* repo, void* user_data) {
+    char command[256];
+    int status;
+    (void)user_data;
+
+    if (!repo) {
+        return -1;
+    }
+    /* repo is [A-Za-z0-9._-]/[A-Za-z0-9._-] only: safe in a shell command. */
+    snprintf(command, sizeof(command), FIRMWARE_UPDATE_BIN " --repo-exists %s >/dev/null 2>&1",
+             repo);
+    status = system(command);
+    if (status == -1 || !WIFEXITED(status) ||
+        (WEXITSTATUS(status) != 0 && WEXITSTATUS(status) != FIRMWARE_REPO_NOT_FOUND_EXIT)) {
+        printf("MQTT firmware_update_repo '%s' could not verify, keeping previous value '%s'\n",
+               repo, app_config.firmware_update_repo);
+        return -1;
+    }
+    if (WEXITSTATUS(status) == FIRMWARE_REPO_NOT_FOUND_EXIT) {
+        printf("MQTT firmware_update_repo '%s' rejected: repository not found on GitHub; "
+               "keeping '%s'\n", repo, app_config.firmware_update_repo);
+        return -1;
+    }
+    if (config_set_value(app_config_path, "firmware_update_repo", repo) != 0) {
+        return -1;
+    }
+    snprintf(app_config.firmware_update_repo, sizeof(app_config.firmware_update_repo),
+             "%s", repo);
+    printf("MQTT firmware_update_repo saved to %s\n", app_config_path);
+    return 0;
 }
 
 static void mqtt_set_rtsp_enabled_callback(int enabled, void* user_data) {
@@ -4648,6 +4726,7 @@ int main(int argc, char *argv[]) {
 
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
+    app_config_path = config_file;
 
     // Load configuration first
     if (config_load(config_file, &app_config) < 0) {
@@ -4746,6 +4825,7 @@ int main(int argc, char *argv[]) {
     mqtt_callbacks.read_vds_address = mqtt_read_vds_address_callback;
     mqtt_callbacks.set_int_setting = mqtt_set_int_setting_callback;
     mqtt_callbacks.set_text_setting = mqtt_set_text_setting_callback;
+    mqtt_callbacks.set_firmware_update_repo = mqtt_set_firmware_update_repo_callback;
     mqtt_init(&app_config, local_ip, &mqtt_callbacks, NULL);
     if (app_config.prometheus_enabled && prometheus_start(app_config.prometheus_port) < 0) {
         printf("Warning: Failed to start Prometheus exporter\n");
@@ -4804,6 +4884,7 @@ int main(int argc, char *argv[]) {
         pj_shutdown();
         return 1;
     }
+    startup_line_recovery();   /* needs call_active_mutex; UART is up */
 
     // Advertise the configured H.264 profile-level-id in SIP and RTSP SDP
     sip_sdp_set_h264_profile_level_id(app_config.video_h264_profile_level_id);

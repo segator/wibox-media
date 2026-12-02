@@ -646,7 +646,31 @@ static void unique_id(char* out, size_t out_size, const char* suffix) {
     snprintf(out, out_size, "wibox_%s_%s", mqtt_state.device_id, norm_suffix);
 }
 
+/*
+ * Home Assistant sub-devices. Everyday entities stay on the main device;
+ * settings and diagnostics go to child devices ("<name> SIP", "<name> Video",
+ * "<name> Maintenance") linked to it with via_device. Only the device block
+ * changes: unique_id, topics, names and entity_category stay the same, so
+ * existing entity IDs survive. Set before publishing each discovery config.
+ */
+static const char* discovery_group_id;    /* NULL: main device */
+static const char* discovery_group_name;
+
+static void discovery_group(const char* id, const char* name) {
+    discovery_group_id = id;
+    discovery_group_name = name;
+}
+
 static void device_json(char* out, size_t out_size) {
+    if (discovery_group_id) {
+        snprintf(out, out_size,
+                 "\"device\":{\"identifiers\":[\"wibox_%s_%s\"],\"name\":\"%s %s\","
+                 "\"model\":\"WiBox 7938\",\"manufacturer\":\"Fermax\","
+                 "\"suggested_area\":\"Entrance\",\"via_device\":\"wibox_%s\"}",
+                 mqtt_state.device_id, discovery_group_id, mqtt_state.device_name,
+                 discovery_group_name, mqtt_state.device_id);
+        return;
+    }
     snprintf(out, out_size,
              "\"device\":{\"identifiers\":[\"wibox_%s\"],\"name\":\"%s\","
              "\"model\":\"WiBox 7938\",\"manufacturer\":\"Fermax\","
@@ -1685,55 +1709,90 @@ static void start_firmware_update_install(void) {
     }
 }
 
+/*
+ * Firmware Update Repository worker: the callback checks the repository on
+ * GitHub and saves it (both may block), so it never runs on the MQTT thread.
+ * firmware_repo_apply_mutex serialises workers; firmware_repo_mutex only
+ * guards firmware_update_repo and is never held across the callback.
+ */
+static pthread_mutex_t firmware_repo_apply_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t firmware_repo_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static void* firmware_repo_apply_thread(void* arg) {
+    char* repo = (char*)arg;
+    char current[sizeof(mqtt_state.firmware_update_repo)];
+    int applied = 0;
+
+    pthread_mutex_lock(&firmware_repo_apply_mutex);
+    pthread_mutex_lock(&firmware_repo_mutex);
+    memcpy(current, mqtt_state.firmware_update_repo, sizeof(current));
+    pthread_mutex_unlock(&firmware_repo_mutex);
+    if (strcmp(repo, current) == 0) {
+        /* already in use: just republish */
+    } else if (!mqtt_state.callbacks.set_firmware_update_repo ||
+               mqtt_state.callbacks.set_firmware_update_repo(repo,
+                                                             mqtt_state.user_data) != 0) {
+        printf("%s: firmware update repository '%s' not accepted; keeping '%s'\n",
+               MQTT_FILE, repo, current);
+    } else {
+        printf("%s: firmware update repository set to '%s'\n", MQTT_FILE, repo);
+        applied = 1;
+    }
+    pthread_mutex_lock(&firmware_repo_mutex);
+    if (applied) {
+        snprintf(mqtt_state.firmware_update_repo, sizeof(mqtt_state.firmware_update_repo),
+                 "%s", repo);
+    }
+    publish_suffix("firmware/update/repo", mqtt_state.firmware_update_repo, 1);
+    pthread_mutex_unlock(&firmware_repo_mutex);
+    pthread_mutex_unlock(&firmware_repo_apply_mutex);
+    if (applied && !mqtt_state.firmware_update_installing) {
+        firmware_update_check_and_publish();
+    }
+    free(repo);
+    return NULL;
+}
+
+static int start_firmware_repo_apply(const char* repo) {
+    pthread_t thread;
+    char* copy = strdup(repo);
+
+    if (!copy) {
+        return -1;
+    }
+    if (pthread_create(&thread, NULL, firmware_repo_apply_thread, copy) != 0) {
+        printf("%s: firmware update repository check could not start; keeping '%s'\n",
+               MQTT_FILE, mqtt_state.firmware_update_repo);
+        free(copy);
+        return -1;
+    }
+    pthread_detach(thread);
+    return 0;
+}
+
 void mqtt_publish_discovery(void) {
     if (!mqtt_state.enabled || !mqtt_state.connected) return;
 
     clear_legacy_entities();
-    if (mqtt_state.firmware_update_enabled) {
-        publish_firmware_update_button_config();
-        publish_firmware_update_refresh_button_config();
-        publish_firmware_update_binary_sensor_config();
-        publish_firmware_update_version_config();
-    } else {
-        clear_firmware_update_entities();
-    }
+
+    /* Main device: everyday actions and state. */
+    discovery_group(NULL, NULL);
     publish_button_config();
     publish_f1_button_config();
     publish_main_camera_button_config();
     publish_secondary_camera_button_config();
-    publish_secondary_camera_settings_config();
-    publish_reboot_button_config();
-    publish_developer_mode_switch_config();
-    publish_developer_simulate_ding_button_config();
-    publish_developer_simulate_handset_answered_button_config();
     publish_snapshot_button_config();
     publish_snapshot_image_config();
-    publish_uart_event_config();
-    publish_call_event_config();
     publish_sensor_config("media_state", "Media State", "media/state", "", "phone", NULL);
-    publish_sensor_config("call_id", "Call ID", "call/id", "", "identifier", "diagnostic");
-    publish_sensor_config("firmware_version", "Firmware Version", "firmware/version", "", "tag",
-                          "diagnostic");
-    publish_sensor_config("firmware_commit", "Firmware Commit", "firmware/commit", "",
-                          "source-commit", "diagnostic");
-    publish_sensor_config("firmware_build_timestamp", "Firmware Build Timestamp",
-                          "firmware/build_timestamp", "timestamp", "clock-outline",
-                          "diagnostic");
     publish_unlock_binary_sensor_config();
-    publish_sensor_config("wifi_rssi", "WiFi RSSI", "wifi/rssi", "signal_strength", "wifi",
-                          "diagnostic");
-    publish_video_switch_config();
-    publish_rtsp_switch_config();
+    publish_health_config();
+
+    /* SIP: calls, forwarding and call hang-up. */
+    discovery_group("sip", "SIP");
     publish_sip_outgoing_call_switch_config();
-    publish_hangup_on_door_unlock_switch_config();
-    publish_number_config("video_bitrate", "Video Bitrate", "video/bitrate_kbps",
-                          512, 4096, 256, "kbps", "video-high-definition", "config");
     publish_outgoing_call_target_config();
     publish_outgoing_call_timeout_config();
-    publish_number_config("ring_snapshot_delay", "Snapshot Delay After Ring",
-                          "snapshot/ring_delay_ms", 0, 5000, 500, "ms", "timer-outline",
-                          "config");
-    publish_vds_address_configs();
+    publish_hangup_on_door_unlock_switch_config();
     publish_call_forward_switch_config();
     publish_text_config("sip_allowed_peers", "SIP Allowed Peers",
                         "sip/allowed_peers", "shield-account", 255, "config");
@@ -1750,15 +1809,57 @@ void mqtt_publish_discovery(void) {
                           "Call Hang Up Delay After Door Unlock",
                           "call/hangup_on_door_unlock_delay_ms", 0, 30000, 500, "ms",
                           "timer-sand", "config");
+
+    /* Video: video/RTSP, backchannel, audio silence, camera settings, OSD. */
+    discovery_group("video", "Video");
+    publish_video_switch_config();
+    publish_rtsp_switch_config();
+    publish_number_config("video_bitrate", "Video Bitrate", "video/bitrate_kbps",
+                          512, 4096, 256, "kbps", "video-high-definition", "config");
+    publish_secondary_camera_settings_config();
+    publish_number_config("ring_snapshot_delay", "Snapshot Delay After Ring",
+                          "snapshot/ring_delay_ms", 0, 5000, 500, "ms", "timer-outline",
+                          "config");
+    publish_int_setting_configs();
+    publish_text_setting_configs();
+
+    /* Maintenance: developer, firmware, VDS, reboot and diagnostics. */
+    discovery_group("maintenance", "Maintenance");
+    if (mqtt_state.firmware_update_enabled) {
+        publish_firmware_update_button_config();
+        publish_firmware_update_refresh_button_config();
+        publish_firmware_update_binary_sensor_config();
+        publish_firmware_update_version_config();
+    } else {
+        clear_firmware_update_entities();
+    }
+    publish_text_config("firmware_update_repo", "Firmware Update Repository",
+                        "firmware/update/repo", "source-repository",
+                        (int)sizeof(mqtt_state.firmware_update_repo) - 1, "config");
+    publish_reboot_button_config();
+    publish_developer_mode_switch_config();
+    publish_developer_simulate_ding_button_config();
+    publish_developer_simulate_handset_answered_button_config();
     publish_switch_config("developer_simulated_ding_opens_panel",
                           "Developer Simulated DING Opens Panel",
                           "developer/simulated_ding_opens_panel", "phone-in-talk",
                           "config");
-    publish_int_setting_configs();
-    publish_text_setting_configs();
-    publish_health_config();
+    publish_uart_event_config();
+    publish_call_event_config();
+    publish_sensor_config("call_id", "Call ID", "call/id", "", "identifier", "diagnostic");
+    publish_sensor_config("firmware_version", "Firmware Version", "firmware/version", "", "tag",
+                          "diagnostic");
+    publish_sensor_config("firmware_commit", "Firmware Commit", "firmware/commit", "",
+                          "source-commit", "diagnostic");
+    publish_sensor_config("firmware_build_timestamp", "Firmware Build Timestamp",
+                          "firmware/build_timestamp", "timestamp", "clock-outline",
+                          "diagnostic");
+    publish_sensor_config("wifi_rssi", "WiFi RSSI", "wifi/rssi", "signal_strength", "wifi",
+                          "diagnostic");
+    publish_vds_address_configs();
     publish_sensor_config("health_detail", "Health Detail", "health/detail",
                           "", "stethoscope", "diagnostic");
+    discovery_group(NULL, NULL);
 }
 
 void mqtt_publish_online(void) {
@@ -2626,6 +2727,26 @@ static void handle_mqtt_message(const char* topic, const char* payload, int reta
         }
         return;
     }
+
+    /* Firmware update repository: owner/repo only. The existence check and
+     * the save run on a worker thread (network); an invalid, unknown or
+     * unsaved value keeps (and republishes) the value in use. */
+    topic_path(expected, sizeof(expected), "firmware/update/repo/set");
+    if (strcmp(topic, expected) == 0) {
+        char repo[sizeof(mqtt_state.firmware_update_repo)];
+
+        if (config_validate_github_repo(payload, repo, sizeof(repo)) != 0) {
+            printf("%s: firmware update repository rejected (expected owner/repo); "
+                   "keeping '%s'\n", MQTT_FILE, mqtt_state.firmware_update_repo);
+        } else if (strcmp(repo, mqtt_state.firmware_update_repo) != 0 &&
+                   start_firmware_repo_apply(repo) == 0) {
+            return;   /* the worker publishes the outcome */
+        }
+        pthread_mutex_lock(&firmware_repo_mutex);
+        publish_suffix("firmware/update/repo", mqtt_state.firmware_update_repo, 1);
+        pthread_mutex_unlock(&firmware_repo_mutex);
+        return;
+    }
 }
 
 static int mqtt_subscribe_topics(void) {
@@ -2660,7 +2781,8 @@ static int mqtt_subscribe_topics(void) {
         "vds/address/write_armed/set",
         "vds/address/read/set",
         "firmware/update/install/set",
-        "firmware/update/check/set"
+        "firmware/update/check/set",
+        "firmware/update/repo/set"
     };
     unsigned char packet[4096];
     unsigned char response[64];
@@ -2847,6 +2969,9 @@ static void* mqtt_thread_func(void* arg) {
             }
         }
         mqtt_publish_health(mqtt_state.health_ok, mqtt_state.health_detail);
+        pthread_mutex_lock(&firmware_repo_mutex);
+        publish_suffix("firmware/update/repo", mqtt_state.firmware_update_repo, 1);
+        pthread_mutex_unlock(&firmware_repo_mutex);
         if (mqtt_state.vds_address >= 0) {
             mqtt_publish_vds_address(mqtt_state.vds_address);
         }
@@ -2918,10 +3043,10 @@ int mqtt_init(const wibox_config_t* app_config, const char* local_ip,
         config_clamp_video_secondary_max_ms(app_config->video_secondary_max_ms);
     mqtt_state.secondary_camera_active = 0;
     snprintf(mqtt_state.secondary_camera_reason,
-             sizeof(mqtt_state.secondary_camera_reason), "idle");
+             sizeof(mqtt_state.secondary_camera_reason), "startup");
     mqtt_state.main_camera_active = 0;
     snprintf(mqtt_state.main_camera_reason,
-             sizeof(mqtt_state.main_camera_reason), "idle");
+             sizeof(mqtt_state.main_camera_reason), "startup");
     strncpy(mqtt_state.outgoing_call_target, app_config->outgoing_call_target,
             sizeof(mqtt_state.outgoing_call_target) - 1);
     mqtt_state.outgoing_call_timeout = app_config->outgoing_call_timeout;

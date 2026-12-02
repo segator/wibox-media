@@ -422,6 +422,9 @@ static int fetch_url(const char *url, body_writer_fn writer, void *writer_ctx,
                      text_buffer_t *response_text, char *final_url, size_t final_url_size,
                      int depth);
 
+/* HTTP status of the last response parsed by fetch_once (0 = none). */
+static int last_http_status;
+
 static int fetch_once(const char *url, body_writer_fn writer, void *writer_ctx,
                       text_buffer_t *response_text, char *redirect_url, size_t redirect_size) {
     char host[256];
@@ -439,6 +442,7 @@ static int fetch_once(const char *url, body_writer_fn writer, void *writer_ctx,
     int status = 0;
 
     (void)response_text;
+    last_http_status = 0;
     if (parse_https_url(url, host, sizeof(host), &port, path, sizeof(path)) != 0) {
         log_line(stderr, "[!] bad url: %s", url);
         return -1;
@@ -541,6 +545,7 @@ static int fetch_once(const char *url, body_writer_fn writer, void *writer_ctx,
         close(fd);
         return -1;
     }
+    last_http_status = status;
 
     if (status >= 300 && status < 400) {
         const char *loc = header_value(headers, "Location");
@@ -1155,12 +1160,42 @@ static int fetch_latest_release(const char *repo, char *tag, size_t tag_size) {
     return parse_latest_tag(body.data, tag, tag_size);
 }
 
+/*
+ * --repo-exists: does the GitHub repository answer at all? Releases are not
+ * required. Exit codes: 0 found (HTTP 200, redirects followed), 3 not found
+ * (HTTP 404), 1 any other error.
+ */
+#define REPO_EXISTS_FOUND 0
+#define REPO_EXISTS_ERROR 1
+#define REPO_EXISTS_NOT_FOUND 3
+#define REPO_EXISTS_TIMEOUT_SECONDS 10
+
+static int repo_exists_at(const char *url) {
+    if (fetch_url(url, NULL, NULL, NULL, NULL, 0, 0) == 0) {
+        return REPO_EXISTS_FOUND;
+    }
+    return last_http_status == 404 ? REPO_EXISTS_NOT_FOUND : REPO_EXISTS_ERROR;
+}
+
+static int check_repo_exists(const char *repo) {
+    char api_url[512];
+    int rc;
+
+    snprintf(api_url, sizeof(api_url), "https://api.github.com/repos/%s", repo);
+    rc = repo_exists_at(api_url);
+    log_line(stderr, "[*] repo %s: %s", repo,
+             rc == REPO_EXISTS_FOUND ? "found" :
+             rc == REPO_EXISTS_NOT_FOUND ? "not found" : "could not verify");
+    return rc;
+}
+
 int main(int argc, char **argv) {
     const char *conf_file = DEFAULT_CONF;
     const char *update_file = DEFAULT_UPDATE_FILE;
     const char *install_image = NULL;
     const char *install_expected_md5 = NULL;
     const char *repo = DEFAULT_REPO;
+    const char *repo_exists = NULL;
     bool force = false;
     bool reboot_after = true;
     bool status_only = false;
@@ -1187,10 +1222,11 @@ int main(int argc, char **argv) {
         { "expected-md5", required_argument, NULL, 'm' },
         { "status", no_argument, NULL, 's' },
         { "test-watchdog-guard", no_argument, NULL, 'T' },
+        { "repo-exists", required_argument, NULL, 'E' },
         { 0, 0, 0, 0 }
     };
 
-    while ((opt = getopt_long(argc, argv, "c:r:fno:i:m:sT", long_opts, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "c:r:fno:i:m:sTE:", long_opts, NULL)) != -1) {
         switch (opt) {
         case 'c':
             conf_file = optarg;
@@ -1219,10 +1255,20 @@ int main(int argc, char **argv) {
         case 'T':
             test_watchdog_guard = true;
             break;
+        case 'E':
+            repo_exists = optarg;
+            break;
         default:
-            fprintf(stderr, "usage: %s [--config FILE] [--repo OWNER/REPO] [--force] [--no-reboot] [--output FILE] [--image FILE --expected-md5 MD5] [--status] [--test-watchdog-guard]\n", basename_const(argv[0]));
+            fprintf(stderr, "usage: %s [--config FILE] [--repo OWNER/REPO] [--force] [--no-reboot] [--output FILE] [--image FILE --expected-md5 MD5] [--status] [--test-watchdog-guard] [--repo-exists OWNER/REPO]\n", basename_const(argv[0]));
             return 2;
         }
+    }
+
+    if (repo_exists) {
+        /* Bounded: SIGALRM ends a stalled lookup, which the caller treats as
+         * "could not verify". */
+        alarm(REPO_EXISTS_TIMEOUT_SECONDS);
+        return check_repo_exists(repo_exists);
     }
 
     resolve_watchdog_device(conf_file, watchdog_device, sizeof(watchdog_device));

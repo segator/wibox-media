@@ -69,7 +69,7 @@ mqtt_device_id=
 mqtt_device_name=
 
 firmware_update_enabled=1
-firmware_update_repo=segator/wibox-media
+firmware_update_repo=segator/wibox-media   # Firmware Update Repository (HA text)
 
 prometheus_enabled=1
 prometheus_port=9617
@@ -563,7 +563,8 @@ Behaviour:
   the main call stays as it is.
 - If the line closes first (SIP hang-up, UART hang-up, `STOP_CALL`, handset
   answered) or the daemon shuts down, F1 OFF is sent and the pending revert is
-  cancelled, so the relay is never left on.
+  cancelled, so the relay is never left on. Every daemon start also sends F1
+  OFF (`FB 17 00 22`) once after UART init, in case a crash left it on.
   If the timed F1 OFF write fails, `camera/secondary` stays `ON` with reason
   `revert_failed` and F1 OFF is retried when the line closes.
 - Only one switch can be active at a time; repeated requests are refused.
@@ -652,6 +653,10 @@ monitor's auto switch-on button, for a bounded time.
     `STOP_CALL`, reason `handover`; the line closes when the call ends;
   - `OFF`, the feature turned off, or daemon shutdown: `STOP_CALL`.
 - The hall camera (F1) works while the street camera holds the line.
+- While a hold owns the line, the marker `/tmp/wibox-monitor-line` exists; it
+  is removed however the hold ends. If the daemon restarts during a hold
+  (crash, watchdog), it finds the marker at start-up and, with no call active,
+  sends `STOP_CALL` once so the shared bus is not left busy.
 
 **Shared-bus trade-off.** The VDS bus is shared with the whole building. While
 the line is held, other indoor monitors cannot use it and a visitor pressing
@@ -671,10 +676,15 @@ MQTT:
 wibox/<hostname>/camera/main/set          = ON | PRESS | OFF   (command, never retained)
 wibox/<hostname>/camera/main/state        = ON | OFF           (retained)
 wibox/<hostname>/camera/main/reason       = active | timeout | stopped | ring | line_closed |
-                                            handover | disabled | shutdown | idle | refused:<reason>
+                                            handover | disabled | shutdown | idle | startup |
+                                            refused:<reason>
 wibox/<hostname>/camera/main/enabled/set  = ON | OFF           (retained setting)
 wibox/<hostname>/camera/main/max_seconds/set = 5..60           (retained setting)
 ```
+
+After a daemon start, the first MQTT connect publishes retained
+`camera/main/state` and `camera/secondary` `OFF` with reason `startup`, so a
+stale `ON` from before the restart never survives.
 
 Home Assistant discovery adds the `Show Street Camera` button (always shown;
 refused while disabled) and the two settings as configuration entities. A
@@ -694,7 +704,7 @@ semi-opaque black band, top-left, 24 px high) into the H.264 main stream:
 | Closed | `video_osd_text_idle` (default `No call`) |
 | Just opened (any owner: panel/handset `START_CALL`, SIP call, RTSP line hold, street camera on demand) | `video_osd_text_connecting` (default `Connecting camera…`) for `video_osd_connecting_ms` |
 | Open, after that time | nothing: the real video stays clean |
-| Hall camera switched on or back while open | the connecting text again, for the same time |
+| Hall camera switched on or back while open | no change: only real line opens show the connecting text |
 
 ```ini
 video_osd_status_enabled=0                    # Video Status Overlay (HA switch)

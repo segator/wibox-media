@@ -221,6 +221,9 @@ int SSL_write(SSL *ssl, const void *buf, int num) {
             ssl_response, sizeof(ssl_response),
             "HTTP/1.0 302 Found\r\nLocation: https://127.0.0.1:%d/loop\r\n\r\n",
             ssl_server_port);
+    } else if (strstr(request, "GET /missing ")) {
+        snprintf(ssl_response, sizeof(ssl_response), "HTTP/1.0 404 Not Found\r\n\r\n{}");
+        ssl_response_len = strlen(ssl_response);
     } else if (strstr(request, "GET /status ")) {
         snprintf(ssl_response, sizeof(ssl_response), "HTTP/1.0 503 Unavailable\r\n\r\n");
         ssl_response_len = strlen(ssl_response);
@@ -647,6 +650,23 @@ static int test_https_transport(void)
 
     local_url(url, sizeof(url), "loop");
     CHECK(download_text(url, &body) == -1);
+
+    /* --repo-exists: 200 (also after a redirect) found, 404 not found,
+     * anything else an error. */
+    local_url(url, sizeof(url), "ok");
+    CHECK(repo_exists_at(url) == REPO_EXISTS_FOUND);
+    local_url(url, sizeof(url), "redirect");
+    CHECK(repo_exists_at(url) == REPO_EXISTS_FOUND);
+    local_url(url, sizeof(url), "missing");
+    CHECK(repo_exists_at(url) == REPO_EXISTS_NOT_FOUND);
+    local_url(url, sizeof(url), "status");
+    CHECK(repo_exists_at(url) == REPO_EXISTS_ERROR);
+    local_url(url, sizeof(url), "malformed");
+    CHECK(repo_exists_at(url) == REPO_EXISTS_ERROR);
+    local_url(url, sizeof(url), "ok");
+    ssl_connect_fails = 1;
+    CHECK(repo_exists_at(url) == REPO_EXISTS_ERROR);
+    ssl_connect_fails = 0;
     close(listener);
     unlink("/tmp/wibox-ca-bundle.pem");
     return 0;

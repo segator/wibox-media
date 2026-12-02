@@ -92,6 +92,13 @@ def send_initial_commands(conn):
     conn.sendall(publish("wibox/test/video/osd_status_enabled/set", "ON", retain=True))
     conn.sendall(publish("wibox/test/video/osd_connecting_ms/set", "2000", retain=True))
     conn.sendall(publish("wibox/test/video/osd_text_idle/set", "Idle \u2026", retain=True))
+    # Firmware Update Repository: owner/repo only; a rejected or unsaved
+    # value keeps the one in use.
+    conn.sendall(publish("wibox/test/firmware/update/repo/set", " acme/wibox-fork ",
+                         retain=True))
+    conn.sendall(publish("wibox/test/firmware/update/repo/set",
+                         "https://github.com/evil/repo"))
+    conn.sendall(publish("wibox/test/firmware/update/repo/set", "unsaved/repo"))
     # A retained VDS write must never be replayed; a live one reaches the daemon.
     conn.sendall(publish("wibox/test/vds/address/write/set", "7", retain=True))
     conn.sendall(publish("wibox/test/vds/address/write/set", "8"))
@@ -256,6 +263,19 @@ def main():
         if (topic, value) not in published:
             print(f"missing setting state publish {topic}={value}", file=sys.stderr)
             return 1
+    repo_states = [body for topic, body in published
+                   if topic == "wibox/test/firmware/update/repo"]
+    if "CALLBACK firmware_update_repo=acme/wibox-fork" not in proc.stdout or \
+            "evil" in proc.stdout or \
+            "wibox/test/firmware/update/repo" not in retained_topics or \
+            not repo_states or repo_states[0] != "segator/wibox-media" or \
+            "acme/wibox-fork" not in repo_states or \
+            any(state not in ("segator/wibox-media", "acme/wibox-fork")
+                for state in repo_states) or \
+            repo_states[-1] != "acme/wibox-fork":
+        print(f"firmware update repository not validated/saved: {repo_states}",
+              file=sys.stderr)
+        return 1
     if "CALLBACK vds_address=8" not in proc.stdout or \
             "CALLBACK vds_address=7" in proc.stdout:
         print("VDS address write must ignore retained commands", file=sys.stderr)
@@ -419,6 +439,7 @@ def main():
         "monitor_enabled": "config", "monitor_max_seconds": "config",
         "video_osd_status_enabled": "config", "video_osd_connecting_ms": "config",
         "video_osd_text_idle": "config", "video_osd_text_connecting": "config",
+        "firmware_update_repo": "config",
     }
     discovered = {}
     for topic, payload in published:
@@ -438,6 +459,67 @@ def main():
             print(f"{object_id}: entity_category={config.get('entity_category')!r}, "
                   f"expected {category!r}", file=sys.stderr)
             return 1
+    # HA sub-devices: everyday entities on the main device, the rest on child
+    # devices linked with via_device. unique_id/topics/names do not move.
+    main_ids = {"open_door", "f1_function", "secondary_camera", "main_camera",
+                "take_snapshot", "media_state", "door_unlocked", "snapshot", "health"}
+    sip_ids = {"sip_outgoing_call_enabled", "outgoing_call_target", "outgoing_call_timeout",
+               "call_forward_enabled", "sip_allowed_peers", "sip_incoming_calls_enabled",
+               "sip_incoming_requires_ring", "sip_incoming_block_after_hangup",
+               "hangup_on_door_unlock", "hangup_on_door_unlock_delay"}
+    video_ids = {"video_enabled", "rtsp_enabled", "video_bitrate", "secondary_camera_enabled",
+                 "secondary_camera_max_ms", "ring_snapshot_delay",
+                 "rtsp_intercom_line_enabled", "rtsp_intercom_line_max_seconds",
+                 "rtsp_backchannel_enabled", "rtsp_backchannel_requires_line",
+                 "audio_silence_recovery_enabled", "audio_silence_reboot_enabled",
+                 "monitor_enabled", "monitor_max_seconds", "video_osd_status_enabled",
+                 "video_osd_connecting_ms", "video_osd_text_idle",
+                 "video_osd_text_connecting"}
+    maintenance_ids = {"firmware_update_repo", "reboot_device", "developer_mode",
+                       "developer_simulate_ding", "developer_simulate_handset_answered",
+                       "developer_simulated_ding_opens_panel", "uart_event", "call_event",
+                       "call_id", "firmware_version", "firmware_commit",
+                       "firmware_build_timestamp", "wifi_rssi", "vds_address",
+                       "vds_address_read", "vds_address_write_armed", "vds_address_write",
+                       "health_detail"}
+    groups = ((main_ids, "wibox_test", None),
+              (sip_ids, "wibox_test_sip", "SIP"),
+              (video_ids, "wibox_test_video", "Video"),
+              (maintenance_ids, "wibox_test_maintenance", "Maintenance"))
+    grouped = set()
+    for ids, identifier, suffix in groups:
+        for object_id in ids:
+            config = discovered.get(f"wibox_test_{object_id}")
+            if config is None:
+                print(f"missing discovery for {object_id}", file=sys.stderr)
+                return 1
+            device = config.get("device", {})
+            if device.get("identifiers") != [identifier] or \
+               device.get("manufacturer") != "Fermax" or \
+               device.get("model") != "WiBox 7938":
+                print(f"{object_id}: device {device!r}, expected {identifier}",
+                      file=sys.stderr)
+                return 1
+            if suffix and (device.get("via_device") != "wibox_test" or
+                           not device.get("name", "").endswith(f" {suffix}")):
+                print(f"{object_id}: child device not linked to the main one: {device!r}",
+                      file=sys.stderr)
+                return 1
+            if not suffix and "via_device" in device:
+                print(f"{object_id}: main device must not have via_device", file=sys.stderr)
+                return 1
+            grouped.add(f"wibox_test_{object_id}")
+    ungrouped = set(discovered) - grouped - {None}
+    if ungrouped:
+        print(f"discovered entities without a device group: {sorted(ungrouped)}",
+              file=sys.stderr)
+        return 1
+    if not any(topic == "homeassistant/text/wibox_test_firmware_update_repo/config" and
+               '"name":"Firmware Update Repository"' in payload and
+               '"command_topic":"wibox/test/firmware/update/repo/set"' in payload
+               for topic, payload in published):
+        print("missing firmware update repository text discovery", file=sys.stderr)
+        return 1
     if discovered["wibox_test_rtsp_enabled"].get("name") != "Video RTSP Enabled" or \
        discovered["wibox_test_outgoing_call_target"].get("name") != "SIP Outgoing Call Target" or \
        discovered["wibox_test_vds_address_read"].get("name") != "VDS Address Read" or \
@@ -473,9 +555,14 @@ def main():
                for topic, payload in published):
         print("missing secondary camera button discovery publish", file=sys.stderr)
         return 1
+    # Cameras start OFF with reason "startup" on connect (retained), so a stale
+    # retained ON from before a restart never survives.
     if ("wibox/test/camera/secondary", "OFF") not in published or \
-       ("wibox/test/camera/secondary/reason", "idle") not in published:
-        print("missing initial secondary camera state", file=sys.stderr)
+       ("wibox/test/camera/secondary/reason", "startup") not in published or \
+       ("wibox/test/camera/main/state", "OFF") not in published or \
+       ("wibox/test/camera/main/reason", "startup") not in published or \
+       "wibox/test/camera/main/reason" not in retained_topics:
+        print("missing initial camera states", file=sys.stderr)
         return 1
     if ("wibox/test/camera/secondary", "ON") not in published or \
        ("wibox/test/camera/secondary/reason", "active") not in published:
