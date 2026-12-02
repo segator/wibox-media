@@ -45,9 +45,24 @@ It keeps the layout the build scripts expect:
 `/sdk` during the build.
 
 The compiler drivers (`-gcc`, `-cc`, `-g++`, `-c++`) are wrappers that add
-the vendor toolchain defaults: `-march=armv6k -mfpu=vfp -mfloat-abi=softfp`.
-The output matches the stock firmware: ARMv6K code, VFPv2 and the soft-float
-calling convention.
+the vendor toolchain defaults: `-march=armv6k -mfpu=vfp -mfloat-abi=softfp`,
+plus `-mno-unaligned-access`. The output matches the stock firmware: ARMv6K
+code, VFPv2 and the soft-float calling convention.
+
+`-mno-unaligned-access` is required. From gcc 4.7 on, ARMv6 code may use
+unaligned word and halfword loads and stores (ELF attribute
+`Tag_CPU_unaligned_access: v6`). gcc 4.6.1, the vendor compiler, never
+generates them. On the GK7102S (ARM1176, kernel `3.4.43-gk`) such code
+intermittently corrupts the bytes next to an unaligned store. The kernel logs
+no alignment fault. Firmware v0.19.0 was built without the flag: its Dropbear
+sent a server-to-client cipher list starting with `,hacha20-poly1305` instead
+of `chacha20-poly1305`, and OpenSSH clients refused to connect. The same
+Dropbear source and options, rebuilt with the flag, worked on the device. A
+replay of Dropbear's buffer code on the device showed the corruption in some
+runs without the flag and in none with it. `make verify-image` fails if any
+ELF file in the image carries the attribute (stock binaries never do).
+`make verify-abi` checks the daemon and updater. The build image refuses to
+build if the wrapper or PJSIP enable unaligned access.
 
 Known differences from the original vendor toolchain (crosstool-NG 1.18.0,
 gcc 4.6.1):
@@ -60,8 +75,9 @@ gcc 4.6.1):
   unknown.
 
 `make verify-abi` checks the built daemon and updater: ELF32 ARM EABI5,
-`Tag_CPU_arch v6K`, no VFP-register arguments, interpreter
-`/lib/ld-uClibc.so.0`, and only allowed `NEEDED` libraries. The firmware
+`Tag_CPU_arch v6K`, no VFP-register arguments, no
+`Tag_CPU_unaligned_access`, interpreter `/lib/ld-uClibc.so.0`, and only
+allowed `NEEDED` libraries. The firmware
 workflow runs it after `make verify-image`.
 
 The `Build image` workflow (`.github/workflows/build-image.yml`) rebuilds the
