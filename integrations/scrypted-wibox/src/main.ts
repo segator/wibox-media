@@ -55,7 +55,7 @@ class WiboxIntercomMixin extends SettingsMixinDeviceBase<any> implements Interco
         },
         doorLock: {
             title: 'Door Lock Device',
-            description: 'Lock that opens this door. When it reports Unlocked during a talk session, hang up after the delay below. Turn the WiBox "Hang Up on Door Unlock" setting OFF when using this.',
+            description: 'Lock that opens this door. When it reports Unlocked during a talk session, hang up after the delay below. Turn the WiBox "Call Hang Up on Door Unlock" setting OFF when using this.',
             type: 'device',
             deviceFilter: `interfaces.includes('${ScryptedInterface.Lock}')`,
         },

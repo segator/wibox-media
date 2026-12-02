@@ -115,11 +115,11 @@ panel as PCMA RTP. Panel audio keeps flowing through the RTSP audio track.
 | Setting | Value | Why |
 |---|---|---|
 | `video_enabled` | `1` (`Video Enabled` ON) | H.264 video in RTSP |
-| `rtsp_enabled` | `1` (`RTSP Enabled` ON) | Scrypted reads `rtsp://<wibox-ip>:8554/live` |
+| `rtsp_enabled` | `1` (`Video RTSP Enabled` ON) | Scrypted reads `rtsp://<wibox-ip>:8554/live` |
 | `rtsp_auth_user` / `rtsp_auth_pass` | a dedicated user and a random password | Scrypted keeps the stream open 24/7 |
 | `video_bitrate_kbps` | `2048` | Enough for D1; the stream runs continuously |
 | `sip_outgoing_call_enabled` | `0` (`SIP Outgoing Call Enabled` OFF) | No SIP target exists; a ring still publishes `ringing` |
-| `hangup_on_door_unlock` | `0` (`Hang Up on Door Unlock` OFF) | Only when the plugin's **Hang Up After Door Unlock** delay is used |
+| `hangup_on_door_unlock` | `0` (`Call Hang Up on Door Unlock` OFF) | Only when the plugin's **Hang Up After Door Unlock** delay is used |
 | `sip_allowed_peers` | the Scrypted host IP (`SIP Allowed Peers`) | With outgoing SIP off, `auto` matches no host, so Scrypted's calls would get `403` |
 | `sip_incoming_requires_ring_ms` | `90000` (`SIP Incoming Requires Ring Within`) | Firmware-side ring guard: no talk-back call opens the line outside a ring |
 | `sip_incoming_block_after_hangup_ms` | `10000` (`SIP Incoming Blocked After Hang-up`) | Refuses the HomeKit re-dial right after the WiBox hangs up |
@@ -199,7 +199,7 @@ WiBox MQTT id, as in `wibox/<device-id>/media/state`).
 
 ### 5.1 WiBox
 
-1. Turn on `Video Enabled` and `RTSP Enabled` in Home Assistant (or publish
+1. Turn on `Video Enabled` and `Video RTSP Enabled` in Home Assistant (or publish
    retained `ON` to `wibox/<device-id>/video/enabled/set` and
    `wibox/<device-id>/rtsp/enabled/set`).
 2. Edit `/mnt/mtd/sip_media.conf`:
@@ -212,7 +212,7 @@ WiBox MQTT id, as in `wibox/<device-id>/media/state`).
 
 3. Restart the daemon and check `auth=1` in the log (see [Requirements](#wibox)).
 4. Turn `SIP Outgoing Call Enabled` OFF (`wibox/<device-id>/call/outgoing_enabled/set` = `OFF`, retained).
-5. If you will use the plugin's door-unlock delay (5.6), turn `Hang Up on Door Unlock`
+5. If you will use the plugin's door-unlock delay (5.6), turn `Call Hang Up on Door Unlock`
    OFF (`wibox/<device-id>/call/hangup_on_door_unlock/set` = `OFF`, retained).
 
 Expected: an RTSP client sees a **blue** image while nobody is at the door.
@@ -394,7 +394,7 @@ never calls the WiBox.
 Door-unlock hang-up: when the lock reports `Unlocked` during a talk session, the
 plugin keeps the call for **Hang Up After Door Unlock** seconds (so you see the
 visitor go in), then hangs up and frees the line. This needs the WiBox
-`Hang Up on Door Unlock` switch OFF; with it ON, the WiBox hangs up at once.
+`Call Hang Up on Door Unlock` switch OFF; with it ON, the WiBox hangs up at once.
 
 See the [plugin README](../integrations/scrypted-wibox/README.md) for every setting.
 
@@ -440,7 +440,7 @@ only when the panel drives the line:
 RTSP and HomeKit viewing never send `START_CALL`. An idle blue image is expected,
 not a fault.
 
-The firmware has an opt-in **RTSP Viewers Open Intercom Line** switch
+The firmware has an opt-in **Video RTSP Viewers Open Intercom Line** switch
 (`rtsp_intercom_line_enabled`, off by default). **Keep it off with Scrypted.**
 Scrypted keeps the RTSP stream open around the clock, so the line would be held
 whenever the cap allows it, and while it is held the street panel answers a
@@ -529,7 +529,7 @@ then opens the real line. Test it at a real ring.
 | Talk fails: `the WiBox ended the call less than 10 s ago` | Redial after a hang-up | Expected; needs a new ring |
 | Talk-back times out (`INVITE timeout`) | UDP 5060 blocked, or wrong WiBox Host | Check firewall and host |
 | Talk-back connects but the panel hears nothing | UDP 8000 blocked, or Local IP wrong behind NAT | Open UDP 8000; set Local IP Override |
-| Call ends the moment the door opens | WiBox `Hang Up on Door Unlock` ON | Turn it OFF when using the plugin delay |
+| Call ends the moment the door opens | WiBox `Call Hang Up on Door Unlock` ON | Turn it OFF when using the plugin delay |
 | No HKSV clips | Streaming mode is "Stream" | Set "Stream & Allow Recording" (5.8) |
 | No live view, only events | Streaming mode is "Detect Activity" | Use "Stream" or "Stream & Allow Recording" |
 | RTSP `401` in Scrypted | Wrong `rtsp_auth_*` in the URL | Match `/mnt/mtd/sip_media.conf`; restart the daemon after edits |

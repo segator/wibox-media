@@ -20,7 +20,7 @@ subscribed, applied and republished as retained state.
 
 The `VDS Address Write` number and `VDS Address Write Armed` switch SHALL be
 discovered with `retain:false`, and retained commands on them or on
-`Read VDS Address` SHALL be ignored.
+`VDS Address Read` SHALL be ignored.
 
 #### Scenario: Stale retained write
 

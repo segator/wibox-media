@@ -239,8 +239,8 @@ slot is reused only after its thread has exited.
 
 | Setting (Home Assistant entity) | Default | Purpose |
 |---------------------------------|---------|---------|
-| `rtsp_backchannel_enabled` (RTSP Audio Backchannel) | `1` | Offer the ONVIF backchannel track. |
-| `rtsp_backchannel_requires_line` (RTSP Backchannel Requires Open Line) | `1` | Play client audio only while the intercom line is already open. |
+| `rtsp_backchannel_enabled` (Video RTSP Audio Backchannel) | `1` | Offer the ONVIF backchannel track. |
+| `rtsp_backchannel_requires_line` (Video RTSP Backchannel Requires Open Line) | `1` | Play client audio only while the intercom line is already open. |
 
 The SDP gains a third track, `m=audio 0 RTP/AVP 8`, `a=sendonly`,
 `a=control:trackID=2`, but **only for clients that ask for it**: an ONVIF
@@ -289,8 +289,8 @@ opt-in line hold, which blocks the doorbell while held.
 
 | Setting (Home Assistant entity) | Default | Purpose |
 |---------------------------------|---------|---------|
-| `rtsp_intercom_line_enabled` (RTSP Viewers Open Intercom Line) | `0` | Send `START_CALL` while RTSP clients are connected. |
-| `rtsp_intercom_line_max_seconds` (RTSP Intercom Line Max Hold) | `180` | Hard cap (0-3600 s, 0 = no cap). |
+| `rtsp_intercom_line_enabled` (Video RTSP Viewers Open Intercom Line) | `0` | Send `START_CALL` while RTSP clients are connected. |
+| `rtsp_intercom_line_max_seconds` (Video RTSP Intercom Line Max Hold) | `180` | Hard cap (0-3600 s, 0 = no cap). |
 
 Off by default, and it should stay off when anything keeps RTSP open
 permanently (Scrypted, an NVR, an always-on go2rtc stream). Holding the line
@@ -397,8 +397,8 @@ an incoming attempt is cancelled before answer, the ring continues. With
 ### Hang-up after door unlock
 
 With `hangup_on_door_unlock=1`, an MQTT door unlock during a SIP call ends the
-call. `hangup_on_door_unlock_delay_ms` (HA number **Hang Up Delay After Door
-Unlock**, default `0` = immediately) keeps the call, and the visitor's video,
+call. `hangup_on_door_unlock_delay_ms` (HA number **Call Hang Up Delay After
+Door Unlock**, default `0` = immediately) keeps the call, and the visitor's video,
 for that long first. The delayed hang-up is skipped if that call already ended.
 - A video peer can request a keyframe with RTCP PLI/FIR sent to
   `video_rtp_port + 1` (default UDP 8003) or with SIP INFO
@@ -503,7 +503,7 @@ makes doorbell calls vanish without any log line. See
 | Home Assistant entity | Type | Behaviour |
 |-----------------------|------|-----------|
 | VDS Address | sensor | Last `FB 18 xx` the MCU reported; 250 = none. |
-| Read VDS Address | button | Sends `FB 10 04`. Refused while the last report was 250, because on an empty MCU that frame stores address 4. |
+| VDS Address Read | button | Sends `FB 10 04`. Refused while the last report was 250, because on an empty MCU that frame stores address 4. |
 | VDS Address Write Armed | switch | Not retained. Lapses after 120 s and after one write. While on, `CMD_RESET` does not reboot. |
 | VDS Address Write | number (box) | 0-249. Sends `FB 10 xx` plus a read-back, only while armed. |
 
@@ -826,14 +826,14 @@ Small initial JPEG frames are discarded so the published snapshot is taken after
 the panel video has settled.
 
 Real outside-panel rings (`ALARM_REPORT`) also trigger an automatic snapshot.
-The daemon waits for `Ring Snapshot Delay` (`snapshot/ring_delay_ms`, default
+The daemon waits for `Snapshot Delay After Ring` (`snapshot/ring_delay_ms`, default
 `2000`, range `0..5000 ms`, step `500 ms`), then captures without sending
 `START_CALL` or `STOP_CALL`; the physical panel has already opened the video
 path for that ring. Manual snapshots still open a temporary panel context
 because cold captures without it produce a blue frame.
 
-The `Video Enabled`, `RTSP Enabled`, `Video Bitrate`, `Outgoing Call Timeout`
-and `Ring Snapshot Delay` entities are runtime configuration overrides. Without
+The `Video Enabled`, `Video RTSP Enabled`, `Video Bitrate`, `SIP Outgoing Call Timeout`
+and `Snapshot Delay After Ring` entities are runtime configuration overrides. Without
 retained MQTT commands or file overrides, the built-in defaults are
 `video_enabled=0`, `rtsp_enabled=0`, `video_bitrate_kbps=4096`,
 `outgoing_call_timeout=60` and `ring_snapshot_delay_ms=2000`. The boot default

@@ -27,7 +27,7 @@ plus CRC), which the stock application never sends.
 |------|-----------|------|-------------|
 | `FB 00 00 FF` | in | unknown | Unknown, appeared after closing call. |
 | `FB 10 00 1B` | out | unknown | Set after rebooting - CRecord::SetMode(2) |
-| `FB 10 04 1F` | out | CUart::Start | Makes the MCU report its state (`FB 18 xx`, `FB 16 xx`, `FB 19 xx`). Sent by the **Read VDS Address** button. On an MCU with no address it would store address 4. |
+| `FB 10 04 1F` | out | CUart::Start | Makes the MCU report its state (`FB 18 xx`, `FB 16 xx`, `FB 19 xx`). Sent by the **VDS Address Read** button. On an MCU with no address it would store address 4. |
 | `FB 10 xx yy` | out | VDS address | Stores address `xx` **only while the MCU holds none** (reports 250); otherwise a status query. Sent only by an armed **VDS Address Write**. See [The VDS Bus](vds-bus.md). |
 | `FB 10 5E 79` | out | Unknown | Unknown. Appears after init. |
 | `FB 11 00 1C` | in | AlarmReport | Calling at door from the outside. Additional params: ch = 1 |
