@@ -1,6 +1,6 @@
 capability	requirement	scenario	evidence_ids
 access-control	Main door unlock	MQTT opens the main door	host.mqtt,host.intercom,contract.runtime
-access-control	Main door unlock	DTMF opens the main door	host.intercom,host.sip-media,contract.runtime
+access-control	Main door unlock	DTMF opens the main door	host.intercom,host.sip-media,host.sip-calling,contract.runtime
 access-control	Unlock feedback pulse	Home Assistant observes an unlock	host.mqtt,contract.runtime
 access-control	Auxiliary F1 pulse	F1 is triggered	host.mqtt,host.intercom
 access-control	Physical call-forward control	Call forwarding is enabled	host.mqtt,host.intercom
@@ -73,7 +73,7 @@ installation-recovery	Factory backup before first flash	A stock device is prepar
 installation-recovery	First-boot WiFi provisioning	WiFi config is absent	host.wifi,contract.image,device.install
 installation-recovery	Version-aware shell access	Stock B013 is installed	device.install
 installation-recovery	Verified first image transfer	Network first install	contract.image,device.install
-installation-recovery	Partition-size safety	An image is too large	host.firmware-updater,contract.image,device.install
+installation-recovery	Partition-size safety	An image is too large	host.firmware-updater,host.image-tools,contract.image,device.install
 installation-recovery	Least-invasive recovery order	Custom firmware still has SSH	device.install
 installation-recovery	Least-invasive recovery order	Linux does not provide a shell	device.install
 installation-recovery	Post-recovery checks	Recovery boot completes	device.install,device.core
@@ -94,7 +94,7 @@ mqtt-home-assistant	Retained runtime configuration	Outgoing SIP is disabled	host
 mqtt-home-assistant	Dynamic command availability	A snapshot begins	host.mqtt,host.snapshot-file
 mqtt-home-assistant	Reconnect continuity	Broker reconnects during a call	host.mqtt,host.call-session
 mqtt-home-assistant	Legacy retained cleanup	Firmware upgrades from a legacy release	host.mqtt
-network-services	Administrative SSH	Custom firmware boots normally	contract.runtime,device.network
+network-services	Administrative SSH	Custom firmware boots normally	host.boot-scripts,contract.runtime,device.network
 network-services	Administrative SSH	WiBox enters AP provisioning mode	host.wifi,contract.runtime,device.network
 network-services	AP provisioning portal	User saves new WiFi credentials	host.wifi,contract.image,device.network
 network-services	AP provisioning portal	User opens the provisioning portal	host.wifi,contract.image,device.network
@@ -132,7 +132,7 @@ sip-calling	SDP media contract	Audio-only installation answers	host.sip-sdp,host
 sip-calling	Established panel context	Outgoing call is answered	host.call-flow,host.intercom,host.sip-calling,host.sip-media,contract.runtime
 sip-calling	Termination handling	Remote SIP hangs up while RTSP remains	host.call-flow,host.rtsp,host.sip-calling,host.sip-media,contract.runtime
 sip-calling	Generic outgoing timeout	No one answers	host.call-flow,host.runtime-config,host.sip-calling
-sip-calling	Trusted-LAN signaling	Internet calling is required	contract.runtime,device.network
+sip-calling	Trusted-LAN signaling	Internet calling is required	host.sip-acl,contract.runtime,device.network
 snapshots	Video capability prerequisite	Snapshot is requested with video disabled	host.mqtt,host.sip-media,contract.runtime
 snapshots	Manual cold snapshot	User takes an idle snapshot	host.video-worker,host.snapshot-file,contract.runtime
 snapshots	Physical-ring snapshot	Visitor presses the physical portal	host.call-flow,host.snapshot-file,contract.runtime,device.media
