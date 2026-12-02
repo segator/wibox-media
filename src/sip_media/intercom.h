@@ -14,7 +14,14 @@ typedef enum {
     INTERCOM_CMD_ENABLE_PUSH_STATE,
     INTERCOM_CMD_DISABLE_PUSH_STATE,
     INTERCOM_CMD_F1_ON,
-    INTERCOM_CMD_F1_OFF
+    INTERCOM_CMD_F1_OFF,
+    /*
+     * Open intercom channel 2 ("PANEL2", e.g. the hall camera) as decoded from
+     * stock Sofia CUart::OpenDoorBell(2). UNVERIFIED on hardware: it may switch
+     * the video source of the already-open line or start a new channel-2 call.
+     * Only the guarded secondary-camera path in sip_media.c may send it.
+     */
+    INTERCOM_CMD_START_CALL_PANEL2
 } intercom_cmd_t;
 
 /**

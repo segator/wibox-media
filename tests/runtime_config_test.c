@@ -51,6 +51,14 @@ int main(void)
     CHECK(clamp_recording_max_seconds(0) == 30);
     CHECK(clamp_recording_max_seconds(12) == 12);
     CHECK(clamp_recording_max_seconds(31) == 30);
+    CHECK(clamp_secondary_camera_duration_ms(0, 5000) == 5000);
+    CHECK(clamp_secondary_camera_duration_ms(-1, 5000) == 5000);
+    CHECK(clamp_secondary_camera_duration_ms(10, 5000) == 1000);
+    CHECK(clamp_secondary_camera_duration_ms(3000, 5000) == 3000);
+    CHECK(clamp_secondary_camera_duration_ms(9000, 5000) == 5000);
+    CHECK(clamp_secondary_camera_duration_ms(0, 0) == 1000);
+    CHECK(clamp_secondary_camera_duration_ms(0, 99999) == 15000);
+    CHECK(clamp_secondary_camera_duration_ms(99999, 99999) == 15000);
 
     CHECK(normalize_sip_target_uri("  sip:1000@example.test:5060 \n", uri,
                                    sizeof(uri)) == 0);
