@@ -439,6 +439,13 @@ only when the panel drives the line:
 RTSP and HomeKit viewing never send `START_CALL`. An idle blue image is expected,
 not a fault.
 
+The firmware has an opt-in **RTSP Viewers Open Intercom Line** switch
+(`rtsp_intercom_line_enabled`, off by default). **Keep it off with Scrypted.**
+Scrypted keeps the RTSP stream open around the clock, so the line would be held
+whenever the cap allows it, and while it is held the street panel answers a
+doorbell press with a busy tone and no call happens
+([Coexistence](coexistence.md)).
+
 ### Shared Building Line
 
 The bus is shared by every flat. `START_CALL` occupies it, and the WiBox sends it
@@ -468,6 +475,11 @@ relay delay. The delay buys a real snapshot instead of a blue one.
 - Panel → iPhone audio comes from RTSP, so it has the RTSP + HomeKit transcoding
   delay (A-law → Opus).
 - If the handset in the flat answers first, the panel line belongs to the handset.
+- The firmware also offers an ONVIF RTSP audio backchannel for go2rtc (see
+  [Runtime](sip_media.md#audio-backchannel-two-way-audio-over-rtsp)). Scrypted's
+  RTSP camera does not request it, so its stream is unchanged, and talk-back here
+  stays on SIP. During the plugin's SIP call the SIP audio owns the speaker and
+  any backchannel audio is dropped.
 
 ## 7. Troubleshooting
 

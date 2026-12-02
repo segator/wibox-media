@@ -292,6 +292,13 @@ programming flow: put the WiBox in address programming mode with PB2, then press
 the corresponding button on the physical indoor monitor so the WiBox stores the
 same address.
 
+Check the stored address first: press **Read VDS Address** in Home Assistant
+and compare **VDS Address** with the flat's call code (250 means none). If PB2
+pairing does not capture an address with your monitor, write it from Home
+Assistant instead: turn on **VDS Address Write Armed**, press PB2 five times to
+clear the old address, then enter the address in **VDS Address Write**. See
+[The VDS Bus](vds-bus.md).
+
 A correctly detected outside-panel call appears in the daemon log as:
 
 ```text

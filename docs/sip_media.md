@@ -46,6 +46,12 @@ rtsp_enabled=0
 rtsp_port=8554
 rtsp_auth_user=
 rtsp_auth_pass=
+rtsp_intercom_line_enabled=0
+rtsp_intercom_line_max_seconds=180
+rtsp_backchannel_enabled=1
+rtsp_backchannel_requires_line=1
+audio_silence_recovery_enabled=1
+audio_silence_reboot_enabled=0
 ring_snapshot_delay_ms=2000
 video_secondary_enabled=0
 video_secondary_max_ms=5000
@@ -216,6 +222,112 @@ rtsp://<user>:<password>@<wibox-ip>:8554/live
 RTSP Basic auth is plaintext on the LAN. It prevents accidental unauthenticated
 clients; it is not a replacement for network-level isolation.
 
+The RTSP transport and two-way audio below are based on
+[cmos486/wibox-media](https://github.com/cmos486/wibox-media).
+
+### Transport
+
+The server sends RTP only interleaved over the RTSP TCP connection. A SETUP
+that asks for UDP only (VLC's default) gets `461 Unsupported Transport`, so the
+client retries over TCP instead of receiving data it cannot decode. A
+level-triggered reconcile in the main loop restarts the video worker when video
+clients are connected but no worker runs (go2rtc probes and reconnects within
+about a second). Client threads time out on a silent handshake, and a client
+slot is reused only after its thread has exited.
+
+### Audio backchannel (two-way audio over RTSP)
+
+| Setting (Home Assistant entity) | Default | Purpose |
+|---------------------------------|---------|---------|
+| `rtsp_backchannel_enabled` (RTSP Audio Backchannel) | `1` | Offer the ONVIF backchannel track. |
+| `rtsp_backchannel_requires_line` (RTSP Backchannel Requires Open Line) | `1` | Play client audio only while the intercom line is already open. |
+
+The SDP gains a third track, `m=audio 0 RTP/AVP 8`, `a=sendonly`,
+`a=control:trackID=2`, but **only for clients that ask for it**: an ONVIF
+`Require: ...backchannel` header or a go2rtc User-Agent. Other clients
+(Scrypted's RTSP camera, ffmpeg, VLC, the HA generic camera) get the same
+two-track SDP as before.
+
+Received PCMA has the RTP CSRC list, extension header (WebRTC sets the X bit)
+and padding stripped, goes into a 2 s ring, and a playout thread starts after
+200 ms of buffer and writes exact 160-sample frames on its own 8 kHz clock.
+The log shows `rtsp: backchannel audio pkt=... peak=...` every 250 packets
+(`peak` near 0 means the client sends silence) and, when the client leaves,
+`overruns`, `underruns` and `gated` counters.
+
+**The backchannel never opens the building line.** Before each frame the
+playout thread asks the daemon:
+
+- while a SIP call's audio is active, the frame is dropped: the SIP call owns
+  the speaker, and two writers would garble both;
+- with `rtsp_backchannel_requires_line=1`, the frame is dropped unless the
+  intercom line is already open: an answered call (which already passed
+  `sip_allowed_peers` and the ring guards), the MQTT door-open or snapshot
+  panel context, or the opt-in line hold below;
+- with `rtsp_backchannel_requires_line=0`, the frame is played whenever no SIP
+  call owns the speaker. With the line closed the panel does not hear it.
+
+So in a typical installation the backchannel is useful during a call that is
+answered by something other than a SIP client with its own audio (for example
+go2rtc/Home Assistant while the line is open), or together with the line hold.
+For the HomeKit route, talk-back stays on SIP (see
+[HomeKit via Scrypted](homekit_scrypted.md)).
+
+A go2rtc stream definition is enough for go2rtc to find the backchannel:
+
+```yaml
+streams:
+  wibox: rtsp://<user>:<pass>@<wibox-ip>:8554/live
+```
+
+cmos486's [Home Assistant two-way audio guide](https://github.com/cmos486/wibox-media/blob/custom/docs/homeassistant-two-way-audio.md)
+(go2rtc, WebRTC, remote access and an intercom card) applies, with one
+difference: it assumes viewers open the line automatically. Here that is the
+opt-in line hold, which blocks the doorbell while held.
+
+### Optional line hold for RTSP viewers
+
+| Setting (Home Assistant entity) | Default | Purpose |
+|---------------------------------|---------|---------|
+| `rtsp_intercom_line_enabled` (RTSP Viewers Open Intercom Line) | `0` | Send `START_CALL` while RTSP clients are connected. |
+| `rtsp_intercom_line_max_seconds` (RTSP Intercom Line Max Hold) | `180` | Hard cap (0-3600 s, 0 = no cap). |
+
+Off by default, and it should stay off when anything keeps RTSP open
+permanently (Scrypted, an NVR, an always-on go2rtc stream). Holding the line
+makes the street panel answer a doorbell press with a busy tone and **the call
+never happens** ([Coexistence](coexistence.md)). When enabled:
+
+- the line opens when the first client connects and closes when the last one
+  leaves; a line that a SIP or physical call already owns is never closed from
+  here;
+- if the MCU refuses (`FB 13 01 1F` right after `START_CALL`), retries back
+  off: 5 s, 15 s, 60 s, 300 s; a line the panel drops after a healthy period
+  (about 95 s) is resumed after 1 s;
+- after `rtsp_intercom_line_max_seconds` the line is released and stays
+  released until every client has disconnected;
+- turning the switch off releases a line held for viewers immediately.
+
+## Audio Capture Health
+
+| Setting (Home Assistant entity) | Default | Purpose |
+|---------------------------------|---------|---------|
+| `audio_silence_recovery_enabled` (Audio Silence Recovery) | `1` | Restart the audio engine once per silent episode. |
+| `audio_silence_reboot_enabled` (Audio Silence Reboot) | `0` | Reboot after three silent checks. |
+
+Based on cmos486/wibox-media. The capture has been seen reporting success
+while delivering digital silence (every byte the A-law zero) after an abrupt
+daemon kill or board reset. While RTSP audio listeners are connected, the
+daemon checks every 5 s how far captured samples move from A-law zero (an
+idle bus still shows noise). After 20 s of flat capture:
+
+- **Health** (binary sensor, problem class) turns on and **Health Detail**
+  reads `audio input silent`;
+- the audio engine is restarted once, if recovery is enabled;
+- with reboot enabled, the board reboots after the third fault, but never
+  during a SIP call or while the intercom line is open.
+
+Health returns to OK as soon as real samples arrive.
+
 ## SIP Peer Scoping
 
 `sip_allowed_peers` limits which hosts may talk SIP to the WiBox. Requests from
@@ -381,6 +493,27 @@ paired to the VDS address. See [Getting Started](getting_started.md#10-doorbell-
 
 See [UART Codes](codes.md) for the full list.
 
+### VDS address
+
+Based on cmos486/wibox-media. The VDS address lives in the MCU. A wrong one
+makes doorbell calls vanish without any log line. See
+[The VDS Bus](vds-bus.md) for the background.
+
+| Home Assistant entity | Type | Behaviour |
+|-----------------------|------|-----------|
+| VDS Address | sensor | Last `FB 18 xx` the MCU reported; 250 = none. |
+| Read VDS Address | button | Sends `FB 10 04`. Refused while the last report was 250, because on an empty MCU that frame stores address 4. |
+| VDS Address Write Armed | switch | Not retained. Lapses after 120 s and after one write. While on, `CMD_RESET` does not reboot. |
+| VDS Address Write | number (box) | 0-249. Sends `FB 10 xx` plus a read-back, only while armed. |
+
+Retained commands on these topics are ignored, so nothing is replayed when the
+daemon reconnects, and nothing is sent at boot. `FB 10 xx` only stores an
+address while the MCU holds none; to change one, arm, press PB2 five times to
+clear it, then write the new address.
+
+When address programming (PB2) switches call forwarding off, the daemon turns
+it back on when programming mode ends.
+
 ## Secondary (Hall) Camera — Experimental
 
 > **Untested on hardware.** This feature is off by default
@@ -510,6 +643,15 @@ wibox/<hostname>/sip/incoming_requires_ring_ms/set = 0..600000
 wibox/<hostname>/sip/incoming_block_after_hangup_ms/set = 0..60000
 wibox/<hostname>/developer/simulated_ding_opens_panel/set = ON|OFF
 wibox/<hostname>/call_forward/enabled/set = ON|OFF
+wibox/<hostname>/rtsp/intercom_line_enabled/set = ON|OFF
+wibox/<hostname>/rtsp/intercom_line_max_seconds/set = 0..3600
+wibox/<hostname>/rtsp/backchannel_enabled/set = ON|OFF
+wibox/<hostname>/rtsp/backchannel_requires_line/set = ON|OFF
+wibox/<hostname>/health/audio_silence_recovery/set = ON|OFF
+wibox/<hostname>/health/audio_silence_reboot/set = ON|OFF
+wibox/<hostname>/vds/address/read/set = PRESS              (not retained)
+wibox/<hostname>/vds/address/write_armed/set = ON|OFF      (not retained)
+wibox/<hostname>/vds/address/write/set = 0..249            (not retained)
 wibox/<hostname>/firmware/update/check/set = PRESS
 wibox/<hostname>/firmware/update/install/set = PRESS
 ```
@@ -539,6 +681,16 @@ wibox/<hostname>/rtsp/enabled
 wibox/<hostname>/video/bitrate_kbps
 wibox/<hostname>/call/timeout_seconds
 wibox/<hostname>/call_forward/enabled
+wibox/<hostname>/rtsp/intercom_line_enabled
+wibox/<hostname>/rtsp/intercom_line_max_seconds
+wibox/<hostname>/rtsp/backchannel_enabled
+wibox/<hostname>/rtsp/backchannel_requires_line
+wibox/<hostname>/health/audio_silence_recovery
+wibox/<hostname>/health/audio_silence_reboot
+wibox/<hostname>/health/state                  (OK|PROBLEM)
+wibox/<hostname>/health/detail
+wibox/<hostname>/vds/address                   (last FB 18 report, 250 = none)
+wibox/<hostname>/vds/address/write_armed
 wibox/<hostname>/wifi/rssi
 wibox/<hostname>/firmware/version
 wibox/<hostname>/firmware/commit
