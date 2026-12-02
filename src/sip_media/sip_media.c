@@ -638,7 +638,12 @@ static int test_rtp_socket_health(void) {
 
 static void refresh_local_ip(void) {
     char new_local_ip[16];
-    get_local_ip(new_local_ip, sizeof(new_local_ip));
+
+    /* Never block here: this runs on the ring path, and get_local_ip() waits
+     * up to 10 s for wlan0 at boot. Without a wlan0 address keep the old IP. */
+    if (!get_interface_ip("wlan0", new_local_ip, sizeof(new_local_ip))) {
+        return;
+    }
 
     // Skip invalid results so a transient network-down state does not overwrite a
     // good address with 0.0.0.0. sip_calling_set_local_ip is a no-op if unchanged
