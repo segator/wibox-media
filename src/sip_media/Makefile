@@ -82,6 +82,8 @@ LDFLAGS_USER = -L$(PJSIP_DIR)/pjsip/lib
 LDFLAGS_USER += -L$(PJSIP_DIR)/pjlib/lib
 LDFLAGS_USER += -L$(PJSIP_DIR)/pjlib-util/lib
 ifeq ($(IS_CONTAINER),true)
+    # libap.so comes from the bundled minimal SDK mounted at /sdk.
+    LDFLAGS_USER += -L$(ADI_SDK_DIR)/install/arm11-gcc-uClibc-linux-GK710XS/lib
     LDFLAGS_USER += -L/usr/lib
 else
     LDFLAGS_USER += -L$(ADI_SDK_DIR)/install/arm11-gcc-uClibc-linux-GK710XS/lib

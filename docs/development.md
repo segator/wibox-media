@@ -14,6 +14,72 @@ make docker
 The firmware build uses `wibox-build-tool:latest`, which wraps the pinned build
 environment needed for compatible cramfs/zlib behavior.
 
+`make docker` layers cramfs tools on a base build image passed as
+`BASE_IMAGE`:
+
+```bash
+docker build --build-arg BASE_IMAGE=ghcr.io/acseven/wibox-build:latest \
+  -t wibox-build-tool:latest .
+```
+
+## Base Build Image
+
+The base image is defined in `build-image/` and uses only public inputs:
+
+| Input | Source |
+| --- | --- |
+| Cross toolchain | `ghcr.io/duhow/wibox-crosstool`, pinned by digest: crosstool-NG 1.24.0, gcc 4.9.4, binutils 2.32, uClibc 0.9.33.2 (NPTL), Linux 3.4 headers |
+| PJSIP | `pjproject` 2.11.1 GitHub tarball, SHA-256 pinned, built for `arm-goke-linux-uclibcgnueabi` |
+| `user_wrappers/audio_process.h` | reconstructed `libap.so` interface (`build-image/gk710x-ap`) |
+| Host packages | Debian bullseye from `snapshot.debian.org` (20260610) |
+
+It keeps the layout the build scripts expect:
+
+```text
+/opt/4.6.1/usr/bin/arm-goke-linux-uclibcgnueabi-*   toolchain (symlinks)
+/opt/pjproject-2.11.1/{pjlib,pjlib-util,pjsip}/lib  lib*-arm-goke-linux-uclibcgnueabi.a
+/opt/gk710x/ap/user_wrappers/audio_process.h
+```
+
+`libap.so` and `libadi.a` come from `third_party/gk710x-sdk-min`, mounted at
+`/sdk` during the build.
+
+The compiler drivers (`-gcc`, `-cc`, `-g++`, `-c++`) are wrappers that add
+the vendor toolchain defaults: `-march=armv6k -mfpu=vfp -mfloat-abi=softfp`.
+The output matches the stock firmware: ARMv6K code, VFPv2 and the soft-float
+calling convention.
+
+Known differences from the original vendor toolchain (crosstool-NG 1.18.0,
+gcc 4.6.1):
+
+- gcc 4.9.4 instead of 4.6.1, with binutils 2.32;
+- the toolchain's own runtime (crt files, libgcc) is built soft-float for
+  arm926ej-s (ARMv5TE), which runs on the ARM11 core and shares the softfp
+  calling convention;
+- PJSIP uses upstream defaults, because the private image's `config_site.h` is
+  unknown.
+
+`make verify-abi` checks the built daemon and updater: ELF32 ARM EABI5,
+`Tag_CPU_arch v6K`, no VFP-register arguments, interpreter
+`/lib/ld-uClibc.so.0`, and only allowed `NEEDED` libraries. The firmware
+workflow runs it after `make verify-image`.
+
+The `Build image` workflow (`.github/workflows/build-image.yml`) rebuilds the
+image when `build-image/` changes on `main` or `ci/**` branches, or on manual
+dispatch. It pushes these tags with `GITHUB_TOKEN`:
+
+```text
+ghcr.io/<owner>/wibox-build:latest
+ghcr.io/<owner>/wibox-build:sha-<short-sha>
+ghcr.io/<owner>/wibox-build:<branch>
+```
+
+The firmware workflow uses the `WIBOX_BUILD_IMAGE` repository variable when it
+is set. Otherwise it uses `ghcr.io/<owner>/wibox-build:latest`.
+
+Before flashing an image built with a new toolchain, validate the daemon on a
+WiBox with `make deploy-runtime`.
+
 ## Local Build
 
 ```bash

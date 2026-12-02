@@ -8,7 +8,7 @@
 	test-audio-hw test-video-worker test-h264-annexb test-snapshot-file \
 	test-firmware-update test-hardware-watchdog test-app-watchdog \
 	test-runtime-contract test-spec-coverage test-device-contract \
-	test-watchdog test-wifi-portal coverage \
+	test-watchdog test-wifi-portal coverage verify-abi \
 	deploy-runtime verify-device verify-runtime verify-mqtt device-status \
 	build-inside extract patch pack clean help
 
@@ -241,6 +241,9 @@ verify: test verify-image
 verify-image:
 	@scripts/verify_image.sh
 
+verify-abi:
+	@DOCKER_IMAGE=$(BUILD_IMAGE) scripts/verify_binary_abi.sh
+
 deploy-runtime: build-media
 	@WIBOX_IP=$(WIBOX_IP) WIBOX_USER=$(WIBOX_USER) WIBOX_PASS=$(WIBOX_PASS) \
 		scripts/deploy_runtime.sh
@@ -307,6 +310,7 @@ help:
 	@echo "  make coverage        Measure line/branch coverage and enforce thresholds"
 	@echo "  make verify          Run local tests and verify release/latest"
 	@echo "  make verify-image    Inspect release/latest contents"
+	@echo "  make verify-abi      Check cross-built binaries keep the device ELF/ABI"
 	@echo "  make clean           Remove local build artifacts"
 	@echo ""
 	@echo "Device development:"

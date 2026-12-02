@@ -1,0 +1,96 @@
+name: Build image
+
+on:
+  push:
+    branches: [main, "ci/**"]
+    paths:
+      - "build-image/**"
+      - ".github/workflows/build-image.yml"
+  pull_request:
+    paths:
+      - "build-image/**"
+      - ".github/workflows/build-image.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: build-image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  image:
+    name: Build WiBox base build image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/wibox-build
+      PUSH: ${{ github.event_name != 'pull_request' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: ${{ env.PUSH == 'true' }}
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Image metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=sha,prefix=sha-,format=short
+            type=ref,event=branch
+            type=raw,value=latest
+          labels: |
+            org.opencontainers.image.title=wibox-build
+            org.opencontainers.image.description=WiBox firmware base build image (public toolchain + PJSIP 2.11.1)
+
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: build-image
+          load: true
+          tags: wibox-build:ci
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test toolchain and PJSIP
+        run: |
+          cat > /tmp/smoke.c <<'SRC'
+          #include <pjlib.h>
+          #include <user_wrappers/audio_process.h>
+          int main(void) { return pj_init() == PJ_SUCCESS ? 0 : 1; }
+          SRC
+          docker run --rm -v /tmp/smoke.c:/tmp/smoke.c:ro wibox-build:ci bash -euc '
+            P=/opt/pjproject-2.11.1
+            arm-goke-linux-uclibcgnueabi-gcc -v 2>&1 | tail -1
+            arm-goke-linux-uclibcgnueabi-gcc -O2 -I$P/pjlib/include -I/opt/gk710x/ap \
+              -DPJ_IS_LITTLE_ENDIAN=1 -DPJ_IS_BIG_ENDIAN=0 /tmp/smoke.c \
+              -L$P/pjlib/lib -lpj-arm-goke-linux-uclibcgnueabi -lpthread -lrt -lm -o /tmp/smoke
+            file /tmp/smoke
+            arm-goke-linux-uclibcgnueabi-readelf -A /tmp/smoke | grep -E "Tag_CPU_arch:|Tag_FP_arch:|Tag_ABI_VFP_args" || true
+            arm-goke-linux-uclibcgnueabi-readelf -l /tmp/smoke | grep "ld-uClibc.so.0"
+            ls /opt/pjproject-2.11.1/pjsip/lib /opt/pjproject-2.11.1/pjlib-util/lib /opt/pjproject-2.11.1/pjlib/lib
+          '
+
+      - name: Push image
+        if: ${{ env.PUSH == 'true' }}
+        uses: docker/build-push-action@v6
+        with:
+          context: build-image
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
