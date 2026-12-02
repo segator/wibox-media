@@ -48,7 +48,7 @@ endif
 # source files
 ################################################################################
 
-SOURCES = sip_media.c sip_calling.c sip_sdp.c intercom.c config.c runtime_config.c mqtt.c prometheus.c audio_hw.c video_worker.c rtsp_stream.c hardware_watchdog.c call_session.c uart_protocol.c h264_annexb.c snapshot_file.c
+SOURCES = sip_media.c sip_calling.c sip_sdp.c sip_acl.c keyframe_request.c intercom.c config.c runtime_config.c mqtt.c prometheus.c audio_hw.c video_worker.c rtsp_stream.c hardware_watchdog.c call_session.c uart_protocol.c h264_annexb.c snapshot_file.c
 
 ################################################################################
 # define user cc flags

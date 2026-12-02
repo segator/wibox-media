@@ -102,6 +102,20 @@ pj_status_t sip_calling_set_target_uri(const char* target_uri);
 void sip_calling_set_video_config(int local_video_rtp_port, int video_payload_type);
 
 /**
+ * Enable or disable auto-answer of new incoming INVITEs. Re-INVITEs inside
+ * the current dialog are always handled. Disabled calls receive 603 Decline.
+ */
+void sip_calling_set_incoming_calls_enabled(int enabled);
+
+/**
+ * Return PJ_TRUE when the request belongs to the current dialog: same
+ * Call-ID, peer From tag equal to the learned remote tag and, when
+ * require_to_tag is set, To tag equal to our local tag.
+ */
+pj_bool_t sip_calling_request_in_dialog(pjsip_rx_data *rdata,
+                                        pj_bool_t require_to_tag);
+
+/**
  * Initiate an outgoing call
  */
 pj_status_t sip_calling_make_call(void);
@@ -137,7 +151,8 @@ pj_bool_t sip_calling_check_timeout(void);
 pj_bool_t sip_calling_handle_response(pjsip_rx_data *rdata);
 
 /**
- * Handle incoming INVITE request
+ * Handle incoming INVITE request. Returns PJ_EBUSY when the INVITE was
+ * rejected and a final response has already been sent.
  */
 pj_status_t sip_calling_handle_incoming_invite(pjsip_rx_data *rdata);
 

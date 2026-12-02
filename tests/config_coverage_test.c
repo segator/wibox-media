@@ -53,6 +53,8 @@ static int test_defaults_and_missing_file(void)
     CHECK_INT(config, sip_outgoing_call_enabled, 1);
     CHECK_INT(config, hangup_on_door_unlock, 1);
     CHECK_INT(config, outgoing_call_timeout, 60);
+    CHECK_INT(config, sip_incoming_calls_enabled, 1);
+    CHECK_STR(config, sip_allowed_peers, "auto");
     CHECK_INT(config, video_enabled, 0);
     CHECK_INT(config, video_bitrate_kbps, 4096);
     CHECK_INT(config, ring_snapshot_delay_ms, 2000);
@@ -81,6 +83,8 @@ static int test_all_supported_keys(void)
         "outgoing_call_timeout=45\n"
         "sip_port=5090\n"
         "rtp_port=9000\n"
+        "sip_incoming_calls_enabled=0\n"
+        "sip_allowed_peers=192.0.2.5, 198.51.100.0/24\n"
         "video_enabled=1\n"
         "video_rtp_port=9002\n"
         "video_payload_type=97\n"
@@ -143,6 +147,8 @@ static int test_all_supported_keys(void)
     CHECK_INT(config, outgoing_call_timeout, 45);
     CHECK_INT(config, sip_port, 5090);
     CHECK_INT(config, rtp_port, 9000);
+    CHECK_INT(config, sip_incoming_calls_enabled, 0);
+    CHECK_STR(config, sip_allowed_peers, "192.0.2.5, 198.51.100.0/24");
     CHECK_INT(config, video_enabled, 1);
     CHECK_INT(config, video_rtp_port, 9002);
     CHECK_INT(config, video_payload_type, 97);

@@ -9,6 +9,14 @@ outgoing_call_target=sip:1000@192.168.0.31:5060
 outgoing_call_timeout=60
 sip_port=5060
 rtp_port=8000
+# Auto-answer direct incoming INVITEs (1) or decline them with 603 (0).
+sip_incoming_calls_enabled=1
+# SIP peers allowed to send requests/responses (comma separated):
+#   auto       host of outgoing_call_target (IPv4 literal only)
+#   A.B.C.D    single IPv4 address, A.B.C.D/N for a subnet
+#   any        accept every source (previous trusted-LAN behaviour)
+# Example for a PBX plus a LAN softphone: auto,192.168.0.0/24
+sip_allowed_peers=auto
 
 # Video Configuration
 video_enabled=0

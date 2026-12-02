@@ -15,6 +15,7 @@ static pjsip_endpoint* sip_endpt = NULL;
 static pj_pool_t* pool = NULL;
 static sip_call_session_t current_session;
 static sip_call_state_callback_t state_callback = NULL;
+static int incoming_calls_enabled = 1;
 static sip_call_audio_callback_t audio_callback = NULL;
 static void* callback_user_data = NULL;
 
@@ -38,6 +39,7 @@ pj_status_t sip_calling_init(const sip_call_config_t* call_config,
     memcpy(&config, call_config, sizeof(sip_call_config_t));
     sip_endpt = endpt;
     pool = mem_pool;
+    incoming_calls_enabled = 1;
 
     // Initialize session
     memset(&current_session, 0, sizeof(sip_call_session_t));
@@ -92,6 +94,62 @@ void sip_calling_set_video_config(int local_video_rtp_port, int video_payload_ty
     }
     printf("sip_calling: video config set to port=%d payload=%d\n",
            config.local_video_rtp_port, config.video_payload_type);
+}
+
+void sip_calling_set_incoming_calls_enabled(int enabled) {
+    incoming_calls_enabled = enabled ? 1 : 0;
+    printf("sip_calling: incoming calls %s\n",
+           incoming_calls_enabled ? "enabled" : "disabled");
+}
+
+static int tag_matches(const pj_str_t *request_tag, const pj_str_t *stored_tag) {
+    if (stored_tag->slen <= 0) {
+        return 1;  // Nothing learned yet (early outgoing dialog)
+    }
+    return request_tag && request_tag->slen > 0 &&
+           pj_strcmp(request_tag, stored_tag) == 0;
+}
+
+static int call_id_matches(pjsip_rx_data *rdata) {
+    pjsip_cid_hdr *cid_hdr;
+
+    if (current_session.state == SIP_CALL_STATE_IDLE ||
+        current_session.call_id.slen <= 0) {
+        return 0;
+    }
+    cid_hdr = (pjsip_cid_hdr*)pjsip_msg_find_hdr(rdata->msg_info.msg,
+                                                  PJSIP_H_CALL_ID, NULL);
+    return cid_hdr && pj_strcmp(&cid_hdr->id, &current_session.call_id) == 0;
+}
+
+pj_bool_t sip_calling_request_in_dialog(pjsip_rx_data *rdata,
+                                        pj_bool_t require_to_tag) {
+    pjsip_from_hdr *from_hdr;
+    pjsip_to_hdr *to_hdr;
+
+    if (!rdata || !rdata->msg_info.msg || !call_id_matches(rdata)) {
+        return PJ_FALSE;
+    }
+
+    // The peer's From tag is the remote tag we learned for this dialog.
+    from_hdr = (pjsip_from_hdr*)pjsip_msg_find_hdr(rdata->msg_info.msg,
+                                                    PJSIP_H_FROM, NULL);
+    if (!tag_matches(from_hdr ? &from_hdr->tag : NULL,
+                     &current_session.remote_tag)) {
+        return PJ_FALSE;
+    }
+
+    // In-dialog requests carry our tag in To. CANCEL mirrors the original
+    // INVITE and has no To tag, so callers can skip this check.
+    if (require_to_tag) {
+        to_hdr = (pjsip_to_hdr*)pjsip_msg_find_hdr(rdata->msg_info.msg,
+                                                    PJSIP_H_TO, NULL);
+        if (!tag_matches(to_hdr ? &to_hdr->tag : NULL,
+                         &current_session.local_tag)) {
+            return PJ_FALSE;
+        }
+    }
+    return PJ_TRUE;
 }
 
 static void set_call_state(sip_call_state_t new_state) {
@@ -329,10 +387,13 @@ pj_status_t sip_calling_handle_incoming_invite(pjsip_rx_data *rdata) {
     // Check if we're already in a call
     if (current_session.state != SIP_CALL_STATE_IDLE) {
         // Check if this is a re-INVITE for an existing call
-        pjsip_cid_hdr *cid_hdr = (pjsip_cid_hdr*)
-            pjsip_msg_find_hdr(rdata->msg_info.msg, PJSIP_H_CALL_ID, NULL);
-        if (cid_hdr && current_session.call_id.slen > 0 &&
-            pj_strcmp(&cid_hdr->id, &current_session.call_id) == 0) {
+        if (call_id_matches(rdata) &&
+            !sip_calling_request_in_dialog(rdata, PJ_TRUE)) {
+            PJ_LOG(2,(THIS_FILE, "re-INVITE Call-ID matches but dialog tags do not - rejecting"));
+            pjsip_endpt_respond_stateless(sip_endpt, rdata, 481, NULL, NULL, NULL);
+            return PJ_EBUSY;
+        }
+        if (sip_calling_request_in_dialog(rdata, PJ_TRUE)) {
             PJ_LOG(3,(THIS_FILE, "Received re-INVITE for established call"));
 
             // Create proper 200 OK response with SDP for re-INVITE
@@ -357,6 +418,10 @@ pj_status_t sip_calling_handle_incoming_invite(pjsip_rx_data *rdata) {
                 pjsip_endpt_respond_stateless(sip_endpt, rdata, 200, NULL, NULL, NULL);
             }
             return PJ_SUCCESS;
+        } else if (!incoming_calls_enabled) {
+            PJ_LOG(2,(THIS_FILE, "Incoming call declined - incoming calls are disabled"));
+            pjsip_endpt_respond_stateless(sip_endpt, rdata, 603, NULL, NULL, NULL);
+            return PJ_EBUSY;
         } else {
             // Different call - check if we should prioritize incoming call
             if (current_session.state == SIP_CALL_STATE_CALLING ||
@@ -380,6 +445,12 @@ pj_status_t sip_calling_handle_incoming_invite(pjsip_rx_data *rdata) {
                 return PJ_EBUSY;
             }
         }
+    }
+
+    if (!incoming_calls_enabled) {
+        PJ_LOG(2,(THIS_FILE, "Incoming call declined - incoming calls are disabled"));
+        pjsip_endpt_respond_stateless(sip_endpt, rdata, 603, NULL, NULL, NULL);
+        return PJ_EBUSY;
     }
 
     // Set up for incoming call (same logic as before)
@@ -487,11 +558,9 @@ pj_status_t sip_calling_handle_incoming_invite(pjsip_rx_data *rdata) {
 pj_status_t sip_calling_handle_incoming_ack(pjsip_rx_data *rdata) {
     PJ_LOG(3,(THIS_FILE, "Received ACK for incoming call"));
 
-    // Verify this ACK is for our current call
-    pjsip_cid_hdr *cid_hdr = (pjsip_cid_hdr*)
-        pjsip_msg_find_hdr(rdata->msg_info.msg, PJSIP_H_CALL_ID, NULL);
-    if (!cid_hdr || pj_strcmp(&cid_hdr->id, &current_session.call_id) != 0) {
-        PJ_LOG(2,(THIS_FILE, "ACK Call-ID doesn't match current call"));
+    // Verify this ACK belongs to our current dialog (Call-ID and tags)
+    if (!sip_calling_request_in_dialog(rdata, PJ_TRUE)) {
+        PJ_LOG(2,(THIS_FILE, "ACK doesn't match current dialog"));
         return PJ_EINVAL;
     }
 
@@ -509,12 +578,9 @@ pj_status_t sip_calling_handle_incoming_ack(pjsip_rx_data *rdata) {
 pj_status_t sip_calling_handle_incoming_bye(pjsip_rx_data *rdata) {
     PJ_LOG(3,(THIS_FILE, "Received BYE request"));
 
-    // Verify this BYE is for our current call
-    pjsip_cid_hdr *cid_hdr = (pjsip_cid_hdr*)
-        pjsip_msg_find_hdr(rdata->msg_info.msg, PJSIP_H_CALL_ID, NULL);
-    if (!cid_hdr || current_session.call_id.slen == 0 ||
-        pj_strcmp(&cid_hdr->id, &current_session.call_id) != 0) {
-        PJ_LOG(2,(THIS_FILE, "BYE Call-ID doesn't match current call"));
+    // Verify this BYE belongs to our current dialog (Call-ID and tags)
+    if (!sip_calling_request_in_dialog(rdata, PJ_TRUE)) {
+        PJ_LOG(2,(THIS_FILE, "BYE doesn't match current dialog"));
         pjsip_endpt_respond_stateless(sip_endpt, rdata, 481, NULL, NULL, NULL); // Call/Transaction Does Not Exist
         return PJ_EINVAL;
     }
@@ -530,6 +596,13 @@ pj_status_t sip_calling_handle_incoming_bye(pjsip_rx_data *rdata) {
 
 pj_status_t sip_calling_handle_incoming_cancel(pjsip_rx_data *rdata) {
     PJ_LOG(3,(THIS_FILE, "Received CANCEL request"));
+
+    // CANCEL mirrors the INVITE: match Call-ID and From tag, no To tag.
+    if (!sip_calling_request_in_dialog(rdata, PJ_FALSE)) {
+        PJ_LOG(2,(THIS_FILE, "CANCEL doesn't match current dialog"));
+        pjsip_endpt_respond_stateless(sip_endpt, rdata, 481, NULL, NULL, NULL);
+        return PJ_EINVAL;
+    }
 
     // Send 200 OK response to CANCEL
     pjsip_endpt_respond_stateless(sip_endpt, rdata, 200, NULL, NULL, NULL);

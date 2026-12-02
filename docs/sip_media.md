@@ -24,6 +24,8 @@ outgoing_call_target=sip:1000@192.168.0.31:5060
 outgoing_call_timeout=60
 sip_port=5060
 rtp_port=8000
+sip_incoming_calls_enabled=1
+sip_allowed_peers=auto
 
 video_enabled=0
 video_rtp_port=8002
@@ -207,6 +209,47 @@ rtsp://<user>:<password>@<wibox-ip>:8554/live
 RTSP Basic auth is plaintext on the LAN. It prevents accidental unauthenticated
 clients; it is not a replacement for network-level isolation.
 
+## SIP Peer Scoping
+
+`sip_allowed_peers` limits which hosts may talk SIP to the WiBox. Requests from
+other hosts get `403 Forbidden` and their responses are ignored. Comma-separated
+tokens:
+
+| Token | Meaning |
+|-------|---------|
+| `auto` (default) | the IPv4 host of `outgoing_call_target` (your PBX) |
+| `192.168.0.40` | one IPv4 address |
+| `192.168.0.0/24` | an IPv4 subnet |
+| `any` | every host (behaviour before this setting existed) |
+
+Examples:
+
+```ini
+# PBX only (default)
+sip_allowed_peers=auto
+# PBX plus a softphone subnet that calls the WiBox directly
+sip_allowed_peers=auto,192.168.0.0/24
+```
+
+If `outgoing_call_target` uses a hostname, `auto` cannot be resolved; the daemon
+then accepts every peer and logs a warning, so set explicit addresses.
+
+Other rules:
+
+- `OPTIONS` keepalives are still answered for any host.
+- ACK, BYE, CANCEL, INFO and re-INVITE must match the current dialog (Call-ID
+  and tags). Anything else gets `481` and changes nothing.
+- SIP INFO DTMF (`#` opens the door) is only accepted inside an established
+  call; an out-of-dialog INFO never unlocks.
+- Incoming RTP audio (and RTP DTMF) is only accepted from the call's remote
+  address.
+- `sip_incoming_calls_enabled=0` declines new incoming INVITEs with `603`;
+  outgoing calls and re-INVITEs are unaffected.
+- A video peer can request a keyframe with RTCP PLI/FIR sent to
+  `video_rtp_port + 1` (default UDP 8003) or with SIP INFO
+  `application/media_control+xml` `picture_fast_update`. Requests are
+  rate-limited to one IDR per 500 ms.
+
 ## Network Endpoints
 
 The custom image exposes small LAN services intended for a trusted home network:
@@ -214,9 +257,10 @@ The custom image exposes small LAN services intended for a trusted home network:
 | Endpoint | Default | Auth | Purpose |
 |----------|---------|------|---------|
 | SSH | TCP 22 | Dropbear password/key auth | administration and recovery |
-| SIP | UDP 5060 | none | call signaling |
-| RTP audio | UDP 8000 | none | PCMA media for SIP |
+| SIP | UDP 5060 | source allow-list (`sip_allowed_peers`) | call signaling |
+| RTP audio | UDP 8000 | accepted only from the call peer | PCMA media for SIP |
 | RTP video | UDP 8002 | none | H.264 media for SIP when `video_enabled=1` |
+| RTCP video | UDP 8003 | accepted only from the call peer | PLI/FIR keyframe requests |
 | RTSP | TCP 8554 | optional Basic auth | Frigate/go2rtc/VLC stream when `rtsp_enabled=1` |
 | Prometheus | TCP 9617 | none | `/metrics` and `/healthz` |
 | MQTT | outbound TCP 1883 | broker credentials | Home Assistant integration |

@@ -20,6 +20,7 @@
 #include <sys/stat.h>        // For mkfifo()
 #include <sys/time.h>        // For gettimeofday()
 #include <ctype.h>           // Character classification
+#include <poll.h>            // Audio RX socket wait
 
 #include "sip_calling.h"     // Our unified SIP calling module
 #include "intercom.h"        // Our communication with the intercom
@@ -33,6 +34,8 @@
 #include "call_session.h"    // Correlated call lifecycle telemetry
 #include "runtime_config.h"  // Runtime value validation and normalization
 #include "uart_protocol.h"   // Fermax UART frame definitions and parsing
+#include "sip_acl.h"         // SIP peer allow-list
+#include "keyframe_request.h" // RTCP PLI/FIR and SIP INFO keyframe requests
 
 #define THIS_FILE "wibox-media-daemon"
 #define CONFIG_FILE "/mnt/mtd/sip_media.conf"
@@ -58,11 +61,19 @@
 #define DTMF_EVENT_STAR  10
 #define DTMF_EVENT_HASH  11
 
+#define AUDIO_RX_POLL_TIMEOUT_MS 20
+#define VIDEO_KEYFRAME_MIN_INTERVAL_MS 500ULL
+#define VIDEO_RTCP_MAX_PACKETS_PER_POLL 16
+
 // Global variables
 static pjsip_endpoint *sip_endpt;     // Main SIP endpoint
 static pj_pool_t *pool;               // Memory pool for PJSIP
 static pj_bool_t quit_flag = PJ_FALSE; // Application shutdown flag
 static int rtp_socket = -1;           // UDP socket for audio (RTP)
+static int video_rtcp_socket = -1;    // UDP socket for video RTCP feedback
+static unsigned long long last_video_keyframe_request_ms = 0;
+static unsigned long sip_acl_denied_count = 0;
+static int sip_acl_auto_warned = 0;
 static pj_thread_t *audio_input_thread;   // Thread handle for AI -> RTP
 static pj_thread_t *audio_output_thread;  // Thread handle for RTP -> AO
 static pthread_mutex_t audio_lifecycle_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -291,6 +302,12 @@ static int attach_video_worker_rtp(const char* remote_ip, int remote_video_port,
 static int clear_video_worker_rtp(void);
 static int clear_video_worker_rtsp(void);
 static int force_video_worker_idr(const char* reason);
+static int request_video_keyframe(const char* reason);
+static int setup_video_rtcp_socket(void);
+static void handle_video_rtcp_packet(const unsigned char* packet, size_t len,
+                                     const struct sockaddr_in* from);
+static void poll_video_rtcp(void);
+static int sip_source_allowed(pjsip_rx_data *rdata, const char* kind);
 static void populate_video_encoder_tuning(video_encoder_tuning_t* tuning);
 static void release_sip_video_or_stop(const char* reason);
 static void close_video_control_fd(void);
@@ -661,6 +678,12 @@ static pj_bool_t handle_sip_info_dtmf(pjsip_rx_data *rdata) {
     body_len = (int)rdata->msg_info.msg->body->len;
     PJ_LOG(3,(THIS_FILE, "SIP INFO body:\n%.*s", body_len, body));
 
+    if (keyframe_request_sip_info(body, (size_t)body_len)) {
+        request_video_keyframe("sip-info-picture-fast-update");
+        pjsip_endpt_respond_stateless(sip_endpt, rdata, 200, NULL, NULL, NULL);
+        return PJ_TRUE;
+    }
+
     for (i = 0; i < body_len; i++) {
         if (body[i] == '#' || body[i] == '*') {
             digit = body[i];
@@ -956,6 +979,100 @@ static int force_video_worker_idr(const char* reason) {
                   reason ? reason : "unknown"));
     }
     return ret;
+}
+
+/*
+ * Peer keyframe requests (RTCP PLI/FIR, SIP INFO picture_fast_update) reuse
+ * the worker FORCE_IDR control. Rate-limit them so a lossy peer cannot turn
+ * every frame into an IDR.
+ */
+static int request_video_keyframe(const char* reason) {
+    unsigned long long now = now_ms();
+
+    if (video_bridge_pid <= 0 || video_bridge_control_fd < 0) {
+        return -1;
+    }
+    if (last_video_keyframe_request_ms != 0 &&
+        now - last_video_keyframe_request_ms < VIDEO_KEYFRAME_MIN_INTERVAL_MS) {
+        PJ_LOG(4,(THIS_FILE, "Keyframe request (%s) rate-limited",
+                  reason ? reason : "unknown"));
+        return 0;
+    }
+    last_video_keyframe_request_ms = now;
+    return force_video_worker_idr(reason) == 0 ? 1 : -1;
+}
+
+static int setup_video_rtcp_socket(void) {
+    struct sockaddr_in local_addr;
+    int rtcp_port = app_config.video_rtp_port + 1;
+    int sock;
+    int reuse = 1;
+    int flags;
+
+    if (app_config.video_rtp_port <= 0 || rtcp_port > 65535) {
+        return -1;
+    }
+    sock = socket(AF_INET, SOCK_DGRAM, 0);
+    if (sock < 0) {
+        printf("Warning: failed to create video RTCP socket: %s\n", strerror(errno));
+        return -1;
+    }
+    setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    flags = fcntl(sock, F_GETFL, 0);
+    if (flags >= 0) {
+        fcntl(sock, F_SETFL, flags | O_NONBLOCK);
+    }
+    memset(&local_addr, 0, sizeof(local_addr));
+    local_addr.sin_family = AF_INET;
+    local_addr.sin_addr.s_addr = INADDR_ANY;
+    local_addr.sin_port = htons((uint16_t)rtcp_port);
+    if (bind(sock, (struct sockaddr*)&local_addr, sizeof(local_addr)) < 0) {
+        printf("Warning: failed to bind video RTCP port %d: %s\n",
+               rtcp_port, strerror(errno));
+        close(sock);
+        return -1;
+    }
+    printf("Video RTCP feedback socket bound to port %d\n", rtcp_port);
+    return sock;
+}
+
+static void handle_video_rtcp_packet(const unsigned char* packet, size_t len,
+                                     const struct sockaddr_in* from) {
+    const sip_call_session_t *session;
+    struct in_addr remote_addr;
+
+    if (!packet || !from || !video_bridge_has_sip_rtp) {
+        return;
+    }
+    session = sip_calling_get_session();
+    if (!session || inet_pton(AF_INET, session->remote_ip, &remote_addr) != 1 ||
+        remote_addr.s_addr != from->sin_addr.s_addr) {
+        PJ_LOG(4,(THIS_FILE, "Ignoring video RTCP from non-call peer %s",
+                  inet_ntoa(from->sin_addr)));
+        return;
+    }
+    if (keyframe_request_rtcp(packet, len)) {
+        request_video_keyframe("rtcp-pli-fir");
+    }
+}
+
+static void poll_video_rtcp(void) {
+    unsigned char packet[1500];
+    int count;
+
+    if (video_rtcp_socket < 0) {
+        return;
+    }
+    for (count = 0; count < VIDEO_RTCP_MAX_PACKETS_PER_POLL; count++) {
+        struct sockaddr_in from;
+        socklen_t from_len = sizeof(from);
+        ssize_t len = recvfrom(video_rtcp_socket, packet, sizeof(packet),
+                               MSG_DONTWAIT, (struct sockaddr*)&from, &from_len);
+        if (len <= 0) {
+            return;
+        }
+        handle_video_rtcp_packet(packet, (size_t)len, &from);
+    }
 }
 
 static void start_video_session(const char* remote_ip, int remote_video_port) {
@@ -2683,6 +2800,14 @@ static void* audio_input_handler(void* arg) {
     return NULL;
 }
 
+// Incoming SIP RTP is accepted only from the negotiated remote address (the
+// same address the daemon sends audio to). The port is not enforced because
+// NAT and some PBX setups use a different source port than the SDP port.
+static int rtp_source_matches_target(const struct sockaddr_in* from,
+                                     const struct sockaddr_in* target) {
+    return from && target && from->sin_addr.s_addr == target->sin_addr.s_addr;
+}
+
 // Separate AO thread (network to speaker)
 static void* audio_output_handler(void* arg) {
     (void)arg;
@@ -2691,6 +2816,7 @@ static void* audio_output_handler(void* arg) {
     int logged_packets = 0;
     int packets_received = 0;
     int payload_bytes_played = 0;
+    unsigned long packets_rejected = 0;
 
     // Allocate buffer based on configuration
     rtp_packet = malloc(app_config.audio_buffer_size + 12);
@@ -2704,18 +2830,52 @@ static void* audio_output_handler(void* arg) {
     while (get_audio_engine_running() && !quit_flag) {
         // === RTP → AO (Network to speaker) ===
         struct sockaddr_in from_addr;
+        struct sockaddr_in sip_target;
         socklen_t from_len = sizeof(from_addr);
-        int sip_active = get_audio_sip_rtp_active();
+        struct pollfd pfd;
+        int ready;
+
+        // Sleep in poll() until a packet arrives instead of spinning on
+        // recvfrom(MSG_DONTWAIT); the timeout bounds shutdown latency.
+        pfd.fd = rtp_socket;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        ready = poll(&pfd, 1, AUDIO_RX_POLL_TIMEOUT_MS);
+        if (ready < 0) {
+            if (errno != EINTR) {
+                usleep(10000);
+            }
+            continue;
+        }
+        if (ready == 0) {
+            continue;
+        }
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            // Socket is being recreated by the input thread; back off briefly.
+            usleep(10000);
+            continue;
+        }
 
         bytes_read = recvfrom(rtp_socket, rtp_packet, app_config.audio_buffer_size + 12, MSG_DONTWAIT,
                              (struct sockaddr*)&from_addr, &from_len);
-
-        if (bytes_read > 12) {
-            unsigned char payload_type = rtp_packet[1] & 0x7F;
-            if (!sip_active) {
-                usleep(10000);
-                continue;
+        if (bytes_read <= 12) {
+            continue;
+        }
+        if (!get_audio_sip_target(&sip_target)) {
+            continue;  // No SIP call: drain and discard.
+        }
+        if (!rtp_source_matches_target(&from_addr, &sip_target)) {
+            packets_rejected++;
+            if (packets_rejected <= 5 || packets_rejected % 500 == 0) {
+                PJ_LOG(2,(THIS_FILE, "Dropping RTP from non-negotiated peer %s:%u (dropped=%lu)",
+                          inet_ntoa(from_addr.sin_addr), ntohs(from_addr.sin_port),
+                          packets_rejected));
             }
+            continue;
+        }
+
+        {
+            unsigned char payload_type = rtp_packet[1] & 0x7F;
             if (logged_packets < 40 || payload_type == current_dtmf_payload_type) {
                 PJ_LOG(3,(THIS_FILE, "Incoming RTP audio: pt=%u len=%d from=%s:%u dtmf_pt=%d",
                           payload_type, (int)bytes_read,
@@ -2723,25 +2883,23 @@ static void* audio_output_handler(void* arg) {
                           current_dtmf_payload_type));
                 logged_packets++;
             }
-            if (parse_rtp_dtmf_event(rtp_packet, bytes_read)) {
-                continue;
-            }
-
-            if (audio_hw_send_frame(rtp_packet + 12, (size_t)(bytes_read - 12)) < 0) {
-                PJ_LOG(2,(THIS_FILE, "Audio hardware output send failed"));
-            } else {
-                packets_received++;
-                payload_bytes_played += (int)(bytes_read - 12);
-            }
+        }
+        if (parse_rtp_dtmf_event(rtp_packet, bytes_read)) {
+            continue;
         }
 
-        usleep(sip_active ? 1000 : 10000);
+        if (audio_hw_send_frame(rtp_packet + 12, (size_t)(bytes_read - 12)) < 0) {
+            PJ_LOG(2,(THIS_FILE, "Audio hardware output send failed"));
+        } else {
+            packets_received++;
+            payload_bytes_played += (int)(bytes_read - 12);
+        }
     }
 
     free(rtp_packet);
 
-    PJ_LOG(3,(THIS_FILE, "Audio output thread stopped: packets=%d payload_bytes=%d",
-              packets_received, payload_bytes_played));
+    PJ_LOG(3,(THIS_FILE, "Audio output thread stopped: packets=%d payload_bytes=%d rejected=%lu",
+              packets_received, payload_bytes_played, packets_rejected));
     return NULL;
 }
 
@@ -2913,8 +3071,37 @@ static void stop_audio_session(void) {
 
 // Handle incoming SIP responses
 static pj_bool_t on_rx_response(pjsip_rx_data *rdata) {
+    if (!sip_source_allowed(rdata, "response")) {
+        return PJ_TRUE;  // Consume and ignore responses from unknown peers
+    }
     // Let unified SIP calling module handle it
     return sip_calling_handle_response(rdata);
+}
+
+// Check the SIP source address against sip_allowed_peers.
+static int sip_source_allowed(pjsip_rx_data *rdata, const char* kind) {
+    int auto_unresolved = 0;
+    int allowed = sip_acl_peer_allowed(app_config.sip_allowed_peers,
+                                       app_config.outgoing_call_target,
+                                       rdata->pkt_info.src_addr.ipv4.sin_addr.s_addr,
+                                       &auto_unresolved);
+
+    if (auto_unresolved && !sip_acl_auto_warned) {
+        sip_acl_auto_warned = 1;
+        PJ_LOG(2,(THIS_FILE, "sip_allowed_peers=auto but outgoing_call_target has no IPv4 host; "
+                  "accepting SIP from any peer. Set sip_allowed_peers explicitly."));
+    }
+    if (!allowed) {
+        sip_acl_denied_count++;
+        if (sip_acl_denied_count <= 10 || sip_acl_denied_count % 100 == 0) {
+            PJ_LOG(2,(THIS_FILE, "Rejected SIP %s from %s:%d (not in sip_allowed_peers, rejected=%lu)",
+                      kind ? kind : "message",
+                      pj_inet_ntoa(rdata->pkt_info.src_addr.ipv4.sin_addr),
+                      pj_ntohs(rdata->pkt_info.src_addr.ipv4.sin_port),
+                      sip_acl_denied_count));
+        }
+    }
+    return allowed;
 }
 
 // Handle incoming SIP requests
@@ -2935,6 +3122,15 @@ static pj_bool_t on_rx_request(pjsip_rx_data *rdata) {
     PJ_LOG(3,(THIS_FILE, "Method: %.*s", method->name.slen, method->name.ptr));
     PJ_LOG(3,(THIS_FILE, "From IP: %s", pj_inet_ntoa(rdata->pkt_info.src_addr.ipv4.sin_addr)));
     PJ_LOG(3,(THIS_FILE, "Source Port: %d", pj_ntohs(rdata->pkt_info.src_addr.ipv4.sin_port)));
+
+    if (!sip_source_allowed(rdata, "request")) {
+        // Never answer ACK; reject everything else explicitly.
+        if (pjsip_method_cmp(method, pjsip_get_ack_method()) != 0) {
+            pjsip_endpt_respond_stateless(sip_endpt, rdata, 403, NULL, NULL, NULL);
+        }
+        PJ_LOG(3,(THIS_FILE, "=== END SIP REQUEST ==="));
+        return PJ_TRUE;
+    }
 
     if (pjsip_method_cmp(method, pjsip_get_invite_method()) == 0) {
         PJ_LOG(3,(THIS_FILE, "Processing INVITE request"));
@@ -2967,7 +3163,15 @@ static pj_bool_t on_rx_request(pjsip_rx_data *rdata) {
     } else if (method->name.slen == 4 &&
                strncmp(method->name.ptr, "INFO", 4) == 0) {
         PJ_LOG(3,(THIS_FILE, "Processing INFO request"));
-        handle_sip_info_dtmf(rdata);
+        // DTMF and media-control INFO are only meaningful inside the
+        // established dialog; an out-of-dialog INFO must never unlock.
+        if (sip_calling_get_state() != SIP_CALL_STATE_ESTABLISHED ||
+            !sip_calling_request_in_dialog(rdata, PJ_TRUE)) {
+            PJ_LOG(2,(THIS_FILE, "Ignoring INFO outside the established dialog"));
+            pjsip_endpt_respond_stateless(sip_endpt, rdata, 481, NULL, NULL, NULL);
+        } else {
+            handle_sip_info_dtmf(rdata);
+        }
 
     } else {
         PJ_LOG(3,(THIS_FILE, "Unsupported method: %.*s", method->name.slen, method->name.ptr));
@@ -3068,6 +3272,12 @@ int main(int argc, char *argv[]) {
     if (rtp_socket < 0) {
         return 1;
     }
+    video_rtcp_socket = setup_video_rtcp_socket();
+
+    if (sip_acl_validate(app_config.sip_allowed_peers) != 0) {
+        printf("Warning: sip_allowed_peers contains invalid entries (ignored): %s\n",
+               app_config.sip_allowed_peers);
+    }
 
     // Check intercom access
     if (intercom_init() < 0) {
@@ -3161,6 +3371,7 @@ int main(int argc, char *argv[]) {
 
     // Set unified SIP calling callbacks
     sip_calling_set_callbacks(on_call_state_change, on_audio_ready, NULL);
+    sip_calling_set_incoming_calls_enabled(app_config.sip_incoming_calls_enabled);
 
     // Start DING monitoring
     if (start_ding_monitoring() < 0) {
@@ -3185,6 +3396,9 @@ int main(int argc, char *argv[]) {
     printf("Outgoing SIP calls: %s, target: %s\n",
            app_config.sip_outgoing_call_enabled ? "enabled" : "disabled",
            app_config.outgoing_call_target);
+    printf("Incoming SIP calls: %s, allowed SIP peers: %s\n",
+           app_config.sip_incoming_calls_enabled ? "enabled" : "disabled",
+           app_config.sip_allowed_peers[0] ? app_config.sip_allowed_peers : "auto");
     printf("Send '%s' to %s to trigger outgoing call\n", app_config.ding_message, app_config.sip_listen_pipe);
 
     // Main event loop
@@ -3197,6 +3411,7 @@ int main(int argc, char *argv[]) {
 
         // Check for timeouts and other periodic tasks
         sip_calling_check_timeout();
+        poll_video_rtcp();
 
         // NAT keep-alive during active calls (every 20 seconds)
         time_t now = time(NULL);
@@ -3231,6 +3446,9 @@ int main(int argc, char *argv[]) {
 
     if (rtp_socket >= 0) {
         close(rtp_socket);
+    }
+    if (video_rtcp_socket >= 0) {
+        close(video_rtcp_socket);
     }
 
     intercom_cleanup();

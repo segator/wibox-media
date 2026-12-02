@@ -35,6 +35,8 @@ void config_init_defaults(wibox_config_t* config) {
     config->outgoing_call_timeout = 60;
     config->sip_port = 5060;
     config->rtp_port = 8000;
+    config->sip_incoming_calls_enabled = 1;
+    strcpy(config->sip_allowed_peers, "auto");
     config->video_enabled = 0;
     config->video_rtp_port = 8002;
     config->video_payload_type = 96;
@@ -141,6 +143,11 @@ static int parse_config_line(const char* line, wibox_config_t* config) {
         config->sip_port = atoi(value);
     } else if (strcmp(key, "rtp_port") == 0) {
         config->rtp_port = atoi(value);
+    } else if (strcmp(key, "sip_incoming_calls_enabled") == 0) {
+        config->sip_incoming_calls_enabled = atoi(value) ? 1 : 0;
+    } else if (strcmp(key, "sip_allowed_peers") == 0) {
+        strncpy(config->sip_allowed_peers, value, sizeof(config->sip_allowed_peers) - 1);
+        config->sip_allowed_peers[sizeof(config->sip_allowed_peers) - 1] = '\0';
     } else if (strcmp(key, "video_enabled") == 0) {
         config->video_enabled = atoi(value);
     } else if (strcmp(key, "video_rtp_port") == 0) {
@@ -326,6 +333,8 @@ void config_print(const wibox_config_t* config) {
     printf("outgoing_call_timeout = %d\n", config->outgoing_call_timeout);
     printf("sip_port = %d\n", config->sip_port);
     printf("rtp_port = %d\n", config->rtp_port);
+    printf("sip_incoming_calls_enabled = %d\n", config->sip_incoming_calls_enabled);
+    printf("sip_allowed_peers = %s\n", config->sip_allowed_peers);
     printf("video_enabled = %d\n", config->video_enabled);
     printf("video_rtp_port = %d\n", config->video_rtp_port);
     printf("video_payload_type = %d\n", config->video_payload_type);

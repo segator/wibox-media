@@ -10,6 +10,8 @@ typedef struct {
     int outgoing_call_timeout;
     int sip_port;
     int rtp_port;
+    int sip_incoming_calls_enabled;
+    char sip_allowed_peers[256];
     int video_enabled;
     int video_rtp_port;
     int video_payload_type;
