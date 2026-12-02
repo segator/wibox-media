@@ -22,18 +22,43 @@ exit "${APP_EXIT_CODE:-7}"
 EOF
 chmod +x "$APP"
 
-wait_for_lines() {
-    file="$1"
-    expected="$2"
+# Poll a condition instead of assuming timing: CI runners can be slow, so
+# every wait has a generous deadline and reports what it was waiting for.
+WAIT_SECONDS="${WIBOX_TEST_WAIT_SECONDS:-15}"
+
+wait_until() {
     attempts=0
-    while [ "$attempts" -lt 100 ]; do
-        count=0
-        [ -f "$file" ] && count=$(wc -l < "$file" | tr -d ' ')
-        [ "$count" -ge "$expected" ] && return 0
+    limit=$((WAIT_SECONDS * 20))
+    while [ "$attempts" -lt "$limit" ]; do
+        if "$@"; then
+            return 0
+        fi
         attempts=$((attempts + 1))
         sleep 0.05
     done
+    echo "timed out after ${WAIT_SECONDS}s waiting for: $*" >&2
+    [ -n "${LOG:-}" ] && [ -f "$LOG" ] && sed 's/^/  log: /' "$LOG" >&2
     return 1
+}
+
+has_lines() {
+    [ -f "$1" ] && [ "$(wc -l < "$1" | tr -d ' ')" -ge "$2" ]
+}
+
+wait_for_lines() {
+    wait_until has_lines "$1" "$2"
+}
+
+log_has() {
+    grep -q "$1" "$LOG" 2>/dev/null
+}
+
+wait_for_log() {
+    wait_until log_has "$1"
+}
+
+file_missing() {
+    [ ! -e "$1" ]
 }
 
 stop_watchdog() {
@@ -56,7 +81,7 @@ WIBOX_OTA_GUARD_PATH="$GUARD" WIBOX_LOG_ROTATE_INTERVAL_SECONDS=60 \
     sh include/bin/app_watchdog.sh fake "$APP" "$LOG" 0 64 &
 WATCHDOG_PID=$!
 wait_for_lines "$STARTS" 2
-grep -q 'exited with code 7, restarting' "$LOG"
+wait_for_log 'exited with code 7, restarting'
 stop_watchdog
 
 STARTS="$TMP_DIR/prepare.starts"
@@ -68,8 +93,8 @@ WIBOX_OTA_GUARD_PATH="$GUARD" WIBOX_LOG_ROTATE_INTERVAL_SECONDS=60 \
     sh include/bin/app_watchdog.sh fake "$APP" "$LOG" 0 64 &
 WATCHDOG_PID=$!
 wait_for_lines "$STARTS" 1
-[ ! -e "$GUARD" ]
-grep -q 'Removing stale pre-flash OTA guard' "$LOG"
+wait_until file_missing "$GUARD"
+wait_for_log 'Removing stale pre-flash OTA guard'
 stop_watchdog
 
 STARTS="$TMP_DIR/flashing.starts"
@@ -80,12 +105,13 @@ APP_START_FILE="$STARTS" WIBOX_WATCHDOG_DIRECT=1 \
 WIBOX_OTA_GUARD_PATH="$GUARD" WIBOX_LOG_ROTATE_INTERVAL_SECONDS=60 \
     sh include/bin/app_watchdog.sh fake "$APP" "$LOG" 0 64 &
 WATCHDOG_PID=$!
-sleep 0.25
+# The watchdog has seen the guard once it logs the pause; no app may start.
+wait_for_log 'OTA guard active state=FLASHING'
 [ ! -e "$STARTS" ]
 [ -e "$GUARD" ]
 rm -f "$GUARD"
 wait_for_lines "$STARTS" 1
-grep -q 'OTA guard cleared; application restart resumed' "$LOG"
+wait_for_log 'OTA guard cleared; application restart resumed'
 stop_watchdog
 
 STARTS="$TMP_DIR/rotation.starts"
@@ -96,13 +122,9 @@ APP_START_FILE="$STARTS" APP_SLEEP_SECONDS=5 WIBOX_WATCHDOG_DIRECT=1 \
 WIBOX_OTA_GUARD_PATH="$GUARD" WIBOX_LOG_ROTATE_INTERVAL_SECONDS=1 \
     sh include/bin/app_watchdog.sh fake "$APP" "$LOG" 0 1 &
 WATCHDOG_PID=$!
-attempts=0
-while [ "$attempts" -lt 60 ] && [ ! -e "$LOG.old" ]; do
-    attempts=$((attempts + 1))
-    sleep 0.05
-done
+# The rotator copies to .old, truncates, then logs: wait for the last step.
+wait_for_log 'Log rotated by background process'
 [ -s "$LOG.old" ]
-grep -q 'Log rotated by background process' "$LOG"
 stop_watchdog
 
 # A crash by signal is reported as such, not as a clean exit.
@@ -116,7 +138,7 @@ WIBOX_OTA_GUARD_PATH="$TMP_DIR/crash.guard" WIBOX_LOG_ROTATE_INTERVAL_SECONDS=60
     sh include/bin/app_watchdog.sh fake "$CRASH_APP" "$LOG" 0 64 &
 WATCHDOG_PID=$!
 wait_for_lines "$STARTS" 2
-grep -q 'exited with code 134 (killed by signal 6 SIGABRT)' "$LOG"
+wait_for_log 'exited with code 134 (killed by signal 6 SIGABRT)'
 stop_watchdog
 
 # Through script(1) the pipeline status is tee's; the real status must win.
@@ -129,8 +151,7 @@ if command -v script >/dev/null 2>&1 &&
         sh include/bin/app_watchdog.sh fake "$APP" "$LOG" 0 64 &
     WATCHDOG_PID=$!
     wait_for_lines "$STARTS" 2
-    sleep 0.2
-    grep -q 'exited with code 7, restarting' "$LOG"
+    wait_for_log 'exited with code 7, restarting'
     if grep -q 'exited with code 0' "$LOG"; then
         echo "script mode logged tee status instead of the app status" >&2
         exit 1
