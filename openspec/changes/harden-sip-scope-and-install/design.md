@@ -57,4 +57,35 @@ reads the status back; statuses 129..191 are logged as signals.
 `/mnt/mtd/reboot_schedule` (empty/missing: default, `off`: none, invalid:
 default plus warning).
 
-No MQTT contract changes.
+## Ring and building-line guards (observes UART/SIP, gates START_CALL)
+
+`note_panel_ring()` (every ring) sets `ring_in_progress` and `last_ring_ms`.
+Established calls clear `ring_in_progress`; handset answer, panel hang-up and
+WiBox-initiated hang-ups (`note_local_hangup()`) also clear `last_ring_ms`.
+The ring timeout clears `ring_in_progress`; if a SIP attempt is still running,
+its later failure publishes `idle`. A non-established SIP termination keeps
+`media_state=ringing` and records a non-terminal `sip_failed` while a ring is
+pending.
+
+Before a new (not in-dialog) INVITE reaches `sip_calling`, the guards answer
+486: within `sip_incoming_block_after_hangup_ms` of a local hang-up, or with no
+unconsumed ring in the last `sip_incoming_requires_ring_ms`. Both default to 0.
+
+`hangup_on_door_unlock_delay_ms > 0` starts a detached thread that ends the call
+only if the same Call-ID is still active after the delay.
+
+The simulated DING calls `ensure_intercom_call_open()` only when
+`developer_simulated_ding_opens_panel=1`.
+
+## MQTT contract
+
+New retained command/state pairs (discovery entities in parentheses):
+`sip/allowed_peers` (text), `sip/incoming_enabled` (switch),
+`sip/incoming_requires_ring_ms`, `sip/incoming_block_after_hangup_ms`,
+`call/hangup_on_door_unlock_delay_ms` (numbers) and
+`developer/simulated_ding_opens_panel` (config switch). Like existing settings,
+Home Assistant publishes `.../set` retained; the broker replays it on every
+reconnect, the daemon applies and republishes state. Invalid peer lists are
+rejected and the current value is republished. `call/hangup_on_door_unlock/set`
+is now subscribed (it was advertised but ignored). Discovery payloads stay
+under the 2 KiB buffer; the SUBSCRIBE buffer grows to 4 KiB.

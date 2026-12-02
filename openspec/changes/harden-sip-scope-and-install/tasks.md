@@ -37,8 +37,18 @@
 - [x] 7.1 Telnet only as fallback or opt-in; configurable periodic reboot — `make test-boot-scripts`
 - [ ] 7.2 Device: SSH boot without telnet; `/mnt/mtd/telnet_enabled` opt-in; crontab content
 
-## 8. Docs and validation
+## 8. Field findings (Scrypted talk-back, outgoing SIP disabled)
 
-- [x] 8.1 Document new keys, files and behaviour
-- [ ] 8.2 `openspec validate harden-sip-scope-and-install --strict` (CLI not available locally)
-- [ ] 8.3 After acceptance: sync deltas, add `openspec/test-coverage.tsv` rows for new scenarios and archive
+- [x] 8.1 `auto` only with outgoing enabled, warning, HA text/switch for peers and incoming — `make test-sip-acl`, `make test-sip-media-orchestration`, `make test-mqtt`
+- [x] 8.2 Ring survives SIP leg failure — `make test-sip-media-orchestration`, `make test-call-flow`
+- [x] 8.3 Incoming ring guard and post-hang-up block, HA numbers — `make test-sip-media-orchestration`, `make test-runtime-config`
+- [x] 8.4 Delayed hang-up after door unlock, HA number — `make test-sip-media-orchestration`
+- [x] 8.5 Simulated DING does not open the panel by default, HA switch — `make test-sip-media-orchestration`
+- [x] 8.6 Subscribe `call/hangup_on_door_unlock/set`; every discovery command topic subscribed — `make test-mqtt`
+- [ ] 8.7 Device: real ring with SIP 404 keeps ringing; Scrypted talk-back allowed only within 90 s of a ring; re-dial after unlock refused; 5 s delayed hang-up; simulated DING leaves the line free; HA entities persist across reboot
+
+## 9. Docs and validation
+
+- [x] 9.1 Document new keys, files and behaviour
+- [ ] 9.2 `openspec validate harden-sip-scope-and-install --strict` (CLI not available locally)
+- [ ] 9.3 After acceptance: sync deltas, add `openspec/test-coverage.tsv` rows for new scenarios and archive

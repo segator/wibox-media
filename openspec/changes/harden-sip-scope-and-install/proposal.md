@@ -20,6 +20,19 @@ A review of v0.18.1 against a stock B013 install found code-level gaps:
 - Root telnet ran on every boot until Dropbear started; the weekly reboot was
   hard-coded.
 
+Real-device testing with outgoing SIP disabled and a talk-back server (Scrypted)
+calling in also showed:
+
+- `auto` silently followed `outgoing_call_target` even with outgoing calls off.
+- A rejected outgoing SIP leg (404) ended `media_state=ringing` after ~60 ms.
+- Any allowed host could answer the door at any time; answering sends
+  START_CALL and occupies the shared building line, and HomeKit re-dialled
+  23 ms after the WiBox's own BYE.
+- The door-unlock hang-up was immediate, cutting the visitor's video.
+- Developer simulated DING sent START_CALL on a real building.
+- The HA "Hang Up on Door Unlock" switch did nothing: its command topic was
+  never subscribed.
+
 ## What Changes
 
 - SIP: `sip_allowed_peers` allow-list (default `auto` = host of
@@ -36,6 +49,17 @@ A review of v0.18.1 against a stock B013 install found code-level gaps:
 - Updater: `mlockall()` before erasing `mtd4`, cramfs validation for `--image`
   and downloads, `MAX_IMAGE_SIZE` = `0x00b10000`.
 - Audio RX waits in `poll()` with a 20 ms timeout.
+- `auto` applies only while outgoing SIP is enabled (warning otherwise);
+  `sip_allowed_peers` and `sip_incoming_calls_enabled` become HA entities.
+- A panel ring lasts until handset answer, panel hang-up, an established call
+  or the ring timeout, independent of SIP leg results.
+- `sip_incoming_requires_ring_ms` and `sip_incoming_block_after_hangup_ms`
+  (default 0) guard the building line; HA numbers.
+- `hangup_on_door_unlock_delay_ms` (default 0); HA number.
+- `developer_simulated_ding_opens_panel` (default 0): simulated DING no longer
+  sends START_CALL by default; HA switch.
+- Subscribe `call/hangup_on_door_unlock/set`; the MQTT test checks every
+  discovery command topic is subscribed. No setting is file-only.
 - Boot telnet only as fallback (Dropbear missing/failed) or opt-in via
   `/mnt/mtd/telnet_enabled`; periodic reboot read from
   `/mnt/mtd/reboot_schedule` (default unchanged: Saturday 03:15).
@@ -64,6 +88,7 @@ A review of v0.18.1 against a stock B013 install found code-level gaps:
 ### Modified Capabilities
 
 - `sip-calling`, `access-control`, `audio-media`, `video-media`,
+  `call-lifecycle`, `developer-controls`, `mqtt-home-assistant`,
   `installation-recovery`, `firmware-updates`, `runtime-resilience`,
   `network-services`, `boot-and-runtime`.
 
