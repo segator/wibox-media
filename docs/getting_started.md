@@ -271,6 +271,9 @@ When MQTT is configured, the daemon publishes Home Assistant discovery for:
 
 Home Assistant should be the normal control surface after installation.
 
+To answer the door from Apple Home instead of a SIP client, see
+[HomeKit via Scrypted](homekit_scrypted.md).
+
 ## 10. Doorbell Call Troubleshooting
 
 If Home Assistant/SIP works when you trigger `DING` manually but real visitors

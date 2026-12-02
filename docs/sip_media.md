@@ -2,6 +2,10 @@
 
 `wibox-media-daemon` is the SIP, media, intercom, MQTT and update runtime.
 
+Alternative client route: [HomeKit via Scrypted](homekit_scrypted.md) uses the
+RTSP stream, MQTT and incoming SIP talk-back instead of an outgoing SIP call to
+Asterisk or another SIP client.
+
 ## Configuration
 
 Persistent config:
