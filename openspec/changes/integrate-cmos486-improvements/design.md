@@ -32,7 +32,7 @@ the panel answer a doorbell press with a busy tone and the call never happens
 `FB 10 xx` stores `xx` only while the MCU holds no address (reported as 250);
 otherwise it acts as a status query. Hence:
 
-- `Read VDS Address` sends `FB 10 04`, refused while the last report was 250
+- `VDS Address Read` sends `FB 10 04`, refused while the last report was 250
   (it would store 4). Nothing is sent automatically at boot.
 - `VDS Address Write` requires `VDS Address Write Armed`, which is not
   retained, lapses after 120 s and disarms after one attempt. Retained

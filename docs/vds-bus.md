@@ -47,7 +47,7 @@ first.
 ## Reading The Address
 
 Home Assistant shows the last address the MCU reported in **VDS Address**.
-Press **Read VDS Address** to ask for it (it sends `FB 10 04`); the MCU replies
+Press **VDS Address Read** to ask for it (it sends `FB 10 04`); the MCU replies
 with three frames:
 
 ```text
@@ -59,7 +59,7 @@ FB 19 01 25    call divert active
 `FB 18 FA` means **250**: no address programmed.
 
 The daemon never sends the query on its own. On an empty MCU the query frame
-itself would store address 4, so **Read VDS Address is refused while the last
+itself would store address 4, so **VDS Address Read is refused while the last
 report was 250**.
 
 ## Setting The Address
@@ -114,7 +114,7 @@ In this fork the line opens for a ring that is answered (SIP established), the
 MQTT door-open panel context, a snapshot with panel context and the developer
 simulated DING (only with its opt-in setting).
 
-`rtsp_intercom_line_enabled` (**RTSP Viewers Open Intercom Line**) also opens
+`rtsp_intercom_line_enabled` (**Video RTSP Viewers Open Intercom Line**) also opens
 it while RTSP clients are connected. It is **off by default**, because holding
 the line occupies the bus: the street panel gets a busy tone and **doorbell
 calls do not happen at all** (see [Coexistence](coexistence.md)). Never enable

@@ -88,6 +88,7 @@ intercom-uart	Reopen guard	A guarded reopen is requested	host.call-flow,contract
 mqtt-home-assistant	Native MQTT client	MQTT is enabled	host.mqtt
 mqtt-home-assistant	Stable topic identity	Identity overrides are empty	host.mqtt,host.config
 mqtt-home-assistant	Home Assistant discovery coverage	Discovery is published	host.mqtt
+mqtt-home-assistant	Home Assistant entity grouping	Device page is grouped	host.mqtt
 mqtt-home-assistant	Retained state and edge events	Home Assistant restarts	host.mqtt
 mqtt-home-assistant	Action replay protection	The daemon reconnects after an old button press	host.mqtt
 mqtt-home-assistant	Retained runtime configuration	Outgoing SIP is disabled	host.mqtt,host.runtime-config

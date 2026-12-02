@@ -255,19 +255,24 @@ reboot
 
 ## 9. Home Assistant
 
-When MQTT is configured, the daemon publishes Home Assistant discovery for:
+When MQTT is configured, the daemon publishes Home Assistant discovery. The
+device page groups the entities by `entity_category`, and related settings
+share a name prefix (`SIP …`, `Call …`, `Video …`, `Audio …`, `Hall Camera …`,
+`VDS …`, `Developer …`, `Firmware …`) so they sort together:
 
-- `Open Door` button;
-- `Take Snapshot` button and `Snapshot` image;
-- `Media State` sensor: `idle`, `ringing`, `established`;
-- firmware version, commit and build timestamp sensors;
-- `Door Unlocked` pulse binary sensor;
-- `WiFi RSSI` sensor;
-- `Video Enabled` switch;
-- `Video Bitrate` and `Outgoing Call Timeout` controls;
-- `Call Forward Enabled` switch;
-- firmware update available/version sensors;
-- firmware update refresh/install buttons.
+| Section | Entities |
+| --- | --- |
+| Controls | `Open Door`, `F1 Function`, `Take Snapshot`, `Show Hall Camera` (only with the hall camera enabled) |
+| Sensors | `Media State` (`idle`, `ringing`, `established`), `Door Unlocked` pulse, `Snapshot` image |
+| Configuration | `SIP Allowed Peers`, `SIP Incoming Calls Enabled`, `SIP Incoming Requires Ring Within`, `SIP Incoming Blocked After Hang-up`, `SIP Outgoing Call Enabled`, `SIP Outgoing Call Target`, `SIP Outgoing Call Timeout`, `Call Forward Enabled`, `Call Hang Up on Door Unlock`, `Call Hang Up Delay After Door Unlock`, `Video Enabled`, `Video Bitrate`, `Video RTSP Enabled`, `Video RTSP Viewers Open Intercom Line`, `Video RTSP Intercom Line Max Hold`, `Video RTSP Audio Backchannel`, `Video RTSP Backchannel Requires Open Line`, `Audio Silence Recovery`, `Audio Silence Reboot`, `Snapshot Delay After Ring`, `Hall Camera Enabled (experimental)`, `Hall Camera Duration`, `Developer Mode`, `Developer Simulate Ding`, `Developer Simulate Handset Answered`, `Developer Simulated DING Opens Panel`, `VDS Address Read`, `VDS Address Write Armed`, `VDS Address Write`, `Reboot Device`, `Firmware Update Install`, `Firmware Update Refresh` |
+| Diagnostic | `Firmware Version`, `Firmware Commit`, `Firmware Build Timestamp`, `Firmware Update Available`, `Firmware Update Version`, `WiFi RSSI`, `Health`, `Health Detail`, `VDS Address`, `Call ID`, `Call Event`, `UART Event` |
+
+The firmware update entities exist only when firmware updates are enabled.
+`VDS Address` is a sensor, and Home Assistant does not allow sensors under
+Configuration, so it sits in Diagnostic next to the VDS controls' read-back.
+Renaming an entity does not change its `unique_id` or MQTT topics, so entity
+IDs that Home Assistant already registered, and the automations that use them,
+keep working.
 
 Home Assistant should be the normal control surface after installation.
 
@@ -292,7 +297,7 @@ programming flow: put the WiBox in address programming mode with PB2, then press
 the corresponding button on the physical indoor monitor so the WiBox stores the
 same address.
 
-Check the stored address first: press **Read VDS Address** in Home Assistant
+Check the stored address first: press **VDS Address Read** in Home Assistant
 and compare **VDS Address** with the flat's call code (250 means none). If PB2
 pairing does not capture an address with your monitor, write it from Home
 Assistant instead: turn on **VDS Address Write Armed**, press PB2 five times to
