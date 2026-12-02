@@ -95,6 +95,8 @@ static int rtsp_stop_count;
 static int reboot_count;
 static int sync_count;
 static int system_count;
+static int system_result;           /* wait status returned by system() */
+static char system_last_command[256];
 
 static void reset_records(void) {
     if (call_session_ready) {
@@ -232,6 +234,8 @@ static void reset_records(void) {
     reboot_count = 0;
     sync_count = 0;
     system_count = 0;
+    system_result = 0;
+    system_last_command[0] = '\0';
     fake_pjsip_reset();
 }
 
@@ -1666,10 +1670,17 @@ static void test_startup_line_recovery(void) {
     close_intercom_call("test");
 }
 
-/* A validated Firmware Update Repository is saved to the loaded config. */
+static int conf_repo_is(const char *path, const char *expected) {
+    wibox_config_t loaded;
+
+    return config_load(path, &loaded) == 0 &&
+           strcmp(loaded.firmware_update_repo, expected) == 0;
+}
+
+/* Firmware Update Repository: checked on GitHub (stubbed firmware_update
+ * --repo-exists exit status), then saved to the loaded config. */
 static void test_firmware_update_repo_persist(void) {
     static const char path[] = "/tmp/wibox-orchestration-conf";
-    wibox_config_t loaded;
     FILE *fp;
 
     reset_records();
@@ -1677,12 +1688,33 @@ static void test_firmware_update_repo_persist(void) {
     CHECK(fp != NULL);
     fputs("sip_port=5070\nfirmware_update_repo=segator/wibox-media\n", fp);
     fclose(fp);
+    snprintf(app_config.firmware_update_repo, sizeof(app_config.firmware_update_repo),
+             "segator/wibox-media");
     app_config_path = path;
+
+    /* 404: rejected, nothing saved. */
+    system_result = 3 << 8;
+    CHECK(mqtt_set_firmware_update_repo_callback("segator/wibox-mediaa", NULL) == -1);
+    CHECK(strstr(system_last_command, "--repo-exists segator/wibox-mediaa") != NULL);
+    CHECK(strcmp(app_config.firmware_update_repo, "segator/wibox-media") == 0);
+    CHECK(conf_repo_is(path, "segator/wibox-media"));
+
+    /* Network or other error (exit 1, killed by the timeout, system()
+     * failure): rejected too. */
+    system_result = 1 << 8;
+    CHECK(mqtt_set_firmware_update_repo_callback("acme/fork", NULL) == -1);
+    system_result = SIGALRM;            /* terminated by a signal */
+    CHECK(mqtt_set_firmware_update_repo_callback("acme/fork", NULL) == -1);
+    system_result = -1;
+    CHECK(mqtt_set_firmware_update_repo_callback("acme/fork", NULL) == -1);
+    CHECK(strcmp(app_config.firmware_update_repo, "segator/wibox-media") == 0);
+    CHECK(conf_repo_is(path, "segator/wibox-media"));
+
+    /* 200 (releases not required): saved. */
+    system_result = 0;
     CHECK(mqtt_set_firmware_update_repo_callback("acme/fork", NULL) == 0);
     CHECK(strcmp(app_config.firmware_update_repo, "acme/fork") == 0);
-    CHECK(config_load(path, &loaded) == 0);
-    CHECK(strcmp(loaded.firmware_update_repo, "acme/fork") == 0);
-    CHECK(loaded.sip_port == 5070);
+    CHECK(conf_repo_is(path, "acme/fork"));
     unlink(path);
 
     /* Save failure: reported, nothing changed. */
@@ -1690,6 +1722,7 @@ static void test_firmware_update_repo_persist(void) {
     CHECK(mqtt_set_firmware_update_repo_callback("other/repo", NULL) == -1);
     CHECK(strcmp(app_config.firmware_update_repo, "acme/fork") == 0);
     app_config_path = CONFIG_FILE;
+    CHECK(mqtt_set_firmware_update_repo_callback(NULL, NULL) == -1);
 }
 
 static int osd_stub_ok(void *ctx) { (void)ctx; return 0; }
@@ -1831,9 +1864,10 @@ int main(void) {
 }
 
 static int test_system(const char *command) {
-    (void)command;
+    snprintf(system_last_command, sizeof(system_last_command), "%s",
+             command ? command : "");
     system_count++;
-    return 0;
+    return system_result;
 }
 
 static int test_reboot(int command) {

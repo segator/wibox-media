@@ -3335,12 +3335,43 @@ static void mqtt_set_text_setting_callback(const char* key, const char* value,
     mqtt_publish_text_setting(key, target);
 }
 
-/* Firmware Update Repository (already validated by mqtt.c): saved to the
- * config file so firmware_update uses it; 0 on success. */
+/*
+ * Firmware Update Repository (syntax already validated by mqtt.c; runs on its
+ * worker thread). The repository must exist on GitHub (releases are not
+ * required): firmware_update --repo-exists asks the API with the updater's
+ * own HTTPS client, bounded to 10 s. Not found or not verifiable: rejected,
+ * so a typo is never stored. Then saved to the config file firmware_update
+ * reads. Returns 0 when saved.
+ */
+#ifndef FIRMWARE_UPDATE_BIN
+#define FIRMWARE_UPDATE_BIN "/usr/bin/firmware_update"
+#endif
+#define FIRMWARE_REPO_NOT_FOUND_EXIT 3
+
 static int mqtt_set_firmware_update_repo_callback(const char* repo, void* user_data) {
+    char command[256];
+    int status;
     (void)user_data;
 
-    if (!repo || config_set_value(app_config_path, "firmware_update_repo", repo) != 0) {
+    if (!repo) {
+        return -1;
+    }
+    /* repo is [A-Za-z0-9._-]/[A-Za-z0-9._-] only: safe in a shell command. */
+    snprintf(command, sizeof(command), FIRMWARE_UPDATE_BIN " --repo-exists %s >/dev/null 2>&1",
+             repo);
+    status = system(command);
+    if (status == -1 || !WIFEXITED(status) ||
+        (WEXITSTATUS(status) != 0 && WEXITSTATUS(status) != FIRMWARE_REPO_NOT_FOUND_EXIT)) {
+        printf("MQTT firmware_update_repo '%s' could not verify, keeping previous value '%s'\n",
+               repo, app_config.firmware_update_repo);
+        return -1;
+    }
+    if (WEXITSTATUS(status) == FIRMWARE_REPO_NOT_FOUND_EXIT) {
+        printf("MQTT firmware_update_repo '%s' rejected: repository not found on GitHub; "
+               "keeping '%s'\n", repo, app_config.firmware_update_repo);
+        return -1;
+    }
+    if (config_set_value(app_config_path, "firmware_update_repo", repo) != 0) {
         return -1;
     }
     snprintf(app_config.firmware_update_repo, sizeof(app_config.firmware_update_repo),

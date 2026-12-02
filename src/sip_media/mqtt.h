@@ -42,7 +42,9 @@ typedef struct {
     void (*set_int_setting)(const char* key, int value, void* user_data);
     /* Table-driven text settings (see mqtt_text_settings in mqtt.c). */
     void (*set_text_setting)(const char* key, const char* value, void* user_data);
-    /* Saves a validated owner/repo to sip_media.conf; returns 0 on success. */
+    /* Checks that a syntactically valid owner/repo exists on GitHub and saves
+     * it to sip_media.conf; returns 0 when saved. Called on a worker thread
+     * (it may block on the network). */
     int (*set_firmware_update_repo)(const char* repo, void* user_data);
 } mqtt_callbacks_t;
 

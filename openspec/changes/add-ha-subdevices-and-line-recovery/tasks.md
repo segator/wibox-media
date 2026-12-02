@@ -8,13 +8,16 @@
 - [x] 1.4 `sip_media.c`: start-up F1 OFF, street-camera line marker and release.
 - [x] 1.5 `mqtt.c`: camera reasons start as `startup`.
 - [x] 1.6 `sip_media.c`: no OSD source-change hook on hall camera switches.
+- [x] 1.7 `firmware_update --repo-exists`; the daemon rejects unknown or
+      unverifiable repositories before saving (worker thread, 10 s bound).
 
 ## 2. Tests
 
 - [x] 2.1 `tests/mqtt_native_mock.py`: device groups, repo text, startup states.
 - [x] 2.2 `tests/config_coverage_test.c`: repo validator, config write-back.
 - [x] 2.3 `tests/sip_media_orchestration_test.c`: marker lifecycle, start-up
-      recovery, repo save, hall camera switch keeps the overlay off.
+      recovery, repo check/save, hall camera switch keeps the overlay off.
+- [x] 2.4 `tests/firmware_update_mock_test.c`: `--repo-exists` 200/404/error.
 
 ## 3. Docs
 

@@ -283,8 +283,11 @@ The categories above still apply on each device. Only the device changes:
 `unique_id`, topics and names stay the same.
 
 `Firmware Update Repository` (Maintenance, configuration) sets
-`firmware_update_repo`. It accepts only `owner/repo` (no URL); an invalid value
-is rejected and the previous one stays. A valid value is saved to
+`firmware_update_repo`. It accepts only `owner/repo` (no URL), and the
+repository must exist on GitHub (it does not need releases yet). The daemon
+asks the GitHub API (`firmware_update --repo-exists`, at most 10 s); a
+malformed, unknown (404) or unverifiable value (no network, rate limit, ...)
+is rejected and the previous one stays. An accepted value is saved to
 `sip_media.conf` and a firmware update check runs at once.
 
 The firmware update entities exist only when firmware updates are enabled.

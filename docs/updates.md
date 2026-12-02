@@ -38,6 +38,9 @@ firmware_update_repo=segator/wibox-media
 entities in MQTT/Home Assistant.
 
 `firmware_update_repo` must be `owner/repo`. The default points to this project.
+It can also be set from Home Assistant (`Firmware Update Repository`); the
+repository must then exist on GitHub (`firmware_update --repo-exists
+owner/repo` exits 0 when found, 3 when not found, 1 on any other error).
 
 ## Home Assistant
 

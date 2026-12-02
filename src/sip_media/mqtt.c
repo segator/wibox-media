@@ -1709,6 +1709,67 @@ static void start_firmware_update_install(void) {
     }
 }
 
+/*
+ * Firmware Update Repository worker: the callback checks the repository on
+ * GitHub and saves it (both may block), so it never runs on the MQTT thread.
+ * firmware_repo_apply_mutex serialises workers; firmware_repo_mutex only
+ * guards firmware_update_repo and is never held across the callback.
+ */
+static pthread_mutex_t firmware_repo_apply_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t firmware_repo_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static void* firmware_repo_apply_thread(void* arg) {
+    char* repo = (char*)arg;
+    char current[sizeof(mqtt_state.firmware_update_repo)];
+    int applied = 0;
+
+    pthread_mutex_lock(&firmware_repo_apply_mutex);
+    pthread_mutex_lock(&firmware_repo_mutex);
+    memcpy(current, mqtt_state.firmware_update_repo, sizeof(current));
+    pthread_mutex_unlock(&firmware_repo_mutex);
+    if (strcmp(repo, current) == 0) {
+        /* already in use: just republish */
+    } else if (!mqtt_state.callbacks.set_firmware_update_repo ||
+               mqtt_state.callbacks.set_firmware_update_repo(repo,
+                                                             mqtt_state.user_data) != 0) {
+        printf("%s: firmware update repository '%s' not accepted; keeping '%s'\n",
+               MQTT_FILE, repo, current);
+    } else {
+        printf("%s: firmware update repository set to '%s'\n", MQTT_FILE, repo);
+        applied = 1;
+    }
+    pthread_mutex_lock(&firmware_repo_mutex);
+    if (applied) {
+        snprintf(mqtt_state.firmware_update_repo, sizeof(mqtt_state.firmware_update_repo),
+                 "%s", repo);
+    }
+    publish_suffix("firmware/update/repo", mqtt_state.firmware_update_repo, 1);
+    pthread_mutex_unlock(&firmware_repo_mutex);
+    pthread_mutex_unlock(&firmware_repo_apply_mutex);
+    if (applied && !mqtt_state.firmware_update_installing) {
+        firmware_update_check_and_publish();
+    }
+    free(repo);
+    return NULL;
+}
+
+static int start_firmware_repo_apply(const char* repo) {
+    pthread_t thread;
+    char* copy = strdup(repo);
+
+    if (!copy) {
+        return -1;
+    }
+    if (pthread_create(&thread, NULL, firmware_repo_apply_thread, copy) != 0) {
+        printf("%s: firmware update repository check could not start; keeping '%s'\n",
+               MQTT_FILE, mqtt_state.firmware_update_repo);
+        free(copy);
+        return -1;
+    }
+    pthread_detach(thread);
+    return 0;
+}
+
 void mqtt_publish_discovery(void) {
     if (!mqtt_state.enabled || !mqtt_state.connected) return;
 
@@ -2667,8 +2728,9 @@ static void handle_mqtt_message(const char* topic, const char* payload, int reta
         return;
     }
 
-    /* Firmware update repository: owner/repo only. An invalid value or a
-     * failed save keeps (and republishes) the value in use. */
+    /* Firmware update repository: owner/repo only. The existence check and
+     * the save run on a worker thread (network); an invalid, unknown or
+     * unsaved value keeps (and republishes) the value in use. */
     topic_path(expected, sizeof(expected), "firmware/update/repo/set");
     if (strcmp(topic, expected) == 0) {
         char repo[sizeof(mqtt_state.firmware_update_repo)];
@@ -2676,23 +2738,13 @@ static void handle_mqtt_message(const char* topic, const char* payload, int reta
         if (config_validate_github_repo(payload, repo, sizeof(repo)) != 0) {
             printf("%s: firmware update repository rejected (expected owner/repo); "
                    "keeping '%s'\n", MQTT_FILE, mqtt_state.firmware_update_repo);
-        } else if (strcmp(repo, mqtt_state.firmware_update_repo) != 0) {
-            if (!mqtt_state.callbacks.set_firmware_update_repo ||
-                mqtt_state.callbacks.set_firmware_update_repo(repo,
-                                                              mqtt_state.user_data) != 0) {
-                printf("%s: firmware update repository '%s' not saved; keeping '%s'\n",
-                       MQTT_FILE, repo, mqtt_state.firmware_update_repo);
-            } else {
-                memcpy(mqtt_state.firmware_update_repo, repo, sizeof(repo));
-                printf("%s: firmware update repository set to '%s'\n", MQTT_FILE, repo);
-                publish_suffix("firmware/update/repo", mqtt_state.firmware_update_repo, 1);
-                if (!mqtt_state.firmware_update_installing) {
-                    firmware_update_check_and_publish();
-                }
-                return;
-            }
+        } else if (strcmp(repo, mqtt_state.firmware_update_repo) != 0 &&
+                   start_firmware_repo_apply(repo) == 0) {
+            return;   /* the worker publishes the outcome */
         }
+        pthread_mutex_lock(&firmware_repo_mutex);
         publish_suffix("firmware/update/repo", mqtt_state.firmware_update_repo, 1);
+        pthread_mutex_unlock(&firmware_repo_mutex);
         return;
     }
 }
@@ -2917,7 +2969,9 @@ static void* mqtt_thread_func(void* arg) {
             }
         }
         mqtt_publish_health(mqtt_state.health_ok, mqtt_state.health_detail);
+        pthread_mutex_lock(&firmware_repo_mutex);
         publish_suffix("firmware/update/repo", mqtt_state.firmware_update_repo, 1);
+        pthread_mutex_unlock(&firmware_repo_mutex);
         if (mqtt_state.vds_address >= 0) {
             mqtt_publish_vds_address(mqtt_state.vds_address);
         }

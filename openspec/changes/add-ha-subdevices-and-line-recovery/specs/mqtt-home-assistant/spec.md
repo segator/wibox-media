@@ -48,18 +48,35 @@ Repository` text entity (`entity_category: config`, Maintenance sub-device) on
 `firmware/update/repo`. A value SHALL be trimmed and accepted only as GitHub
 `owner/repo`: owner 1-39 of `[A-Za-z0-9-]` not starting or ending with `-`,
 repo 1-100 of `[A-Za-z0-9._-]`, not `.` or `..` and without `..`, with no
-scheme, URL, spaces or extra slashes. An accepted value SHALL be saved to
-`sip_media.conf` and SHALL trigger a firmware update check; a rejected value or
-a failed save SHALL be logged and SHALL keep and republish the previous value.
+scheme, URL, spaces or extra slashes. Before saving, the daemon SHALL check
+`GET https://api.github.com/repos/<owner>/<repo>` with the updater's HTTPS
+client, off the MQTT thread and bounded to about 10 s; releases SHALL NOT be
+required. Only an HTTP 200 answer SHALL be accepted: a 404 or any other error
+SHALL reject the value. An accepted value SHALL be saved to `sip_media.conf`
+and SHALL trigger a firmware update check; a rejected value or a failed save
+SHALL be logged and SHALL keep and republish the previous value.
 
 #### Scenario: Valid repository
 
+- GIVEN GitHub answers 200 for `acme/wibox-fork`, which has no releases
 - WHEN `acme/wibox-fork` is set
 - THEN it is saved to `sip_media.conf`, published and a check runs
 
 #### Scenario: Invalid repository
 
 - WHEN `https://github.com/owner/repo` is set
+- THEN it is rejected and the previous value is republished
+
+#### Scenario: Nonexistent repository
+
+- GIVEN GitHub answers 404 for `segator/wibox-mediaa`
+- WHEN it is set
+- THEN it is rejected, not saved, and the previous value is republished
+
+#### Scenario: Repository cannot be verified
+
+- GIVEN the GitHub API cannot be reached in time
+- WHEN a syntactically valid repository is set
 - THEN it is rejected and the previous value is republished
 
 ### Requirement: Camera state after restart
