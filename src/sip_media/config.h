@@ -1,6 +1,8 @@
 #ifndef CONFIG_H
 #define CONFIG_H
 
+#include <stddef.h>
+
 // Configuration structure
 typedef struct {
     // SIP Configuration
@@ -133,5 +135,21 @@ void config_init_defaults(wibox_config_t* config);
  * @param config Pointer to configuration structure
  */
 void config_print(const wibox_config_t* config);
+
+/**
+ * Validate a GitHub "owner/repo" for firmware_update_repo. Surrounding
+ * whitespace is trimmed. owner: 1-39 of [A-Za-z0-9-], not starting or ending
+ * with '-'; repo: 1-100 of [A-Za-z0-9._-], not "." or "..", no "..". No
+ * scheme, URL, spaces or extra slashes. On success the trimmed value is
+ * copied to out. Returns 0 if valid, -1 otherwise (out is then untouched).
+ */
+int config_validate_github_repo(const char* input, char* out, size_t out_size);
+
+/**
+ * Set key=value in a sip_media.conf file: replaces the first line for key or
+ * appends one, keeping every other line. Written to a temporary file next to
+ * it and renamed into place. Returns 0 on success, -1 on error.
+ */
+int config_set_value(const char* config_file, const char* key, const char* value);
 
 #endif // CONFIG_H

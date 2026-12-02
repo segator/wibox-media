@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <unistd.h>
 
 #define THIS_FILE "config"
 
@@ -519,4 +520,118 @@ void config_print(const wibox_config_t* config) {
     printf("audio_output_volume_percent = %d\n", config->audio_output_volume_percent);
     printf("audio_line_mute_ms = %d\n", config->audio_line_mute_ms);
     printf("============================\n");
+}
+
+int config_validate_github_repo(const char* input, char* out, size_t out_size) {
+    const char* start;
+    const char* end;
+    const char* slash = NULL;
+    const char* p;
+    size_t owner_len;
+    size_t repo_len;
+
+    if (!input || !out || out_size == 0) {
+        return -1;
+    }
+    start = input;
+    while (isspace((unsigned char)*start)) start++;
+    end = start + strlen(start);
+    while (end > start && isspace((unsigned char)end[-1])) end--;
+
+    for (p = start; p < end; p++) {
+        if (*p == '/') {
+            if (slash) return -1;              /* extra slash */
+            slash = p;
+        } else if (!isalnum((unsigned char)*p) && *p != '-' &&
+                   *p != '.' && *p != '_') {
+            return -1;                         /* space, ':', '@', ... */
+        }
+    }
+    if (!slash) {
+        return -1;
+    }
+    owner_len = (size_t)(slash - start);
+    repo_len = (size_t)(end - slash - 1);
+    if (owner_len < 1 || owner_len > 39 || start[0] == '-' || slash[-1] == '-') {
+        return -1;
+    }
+    for (p = start; p < slash; p++) {
+        if (!isalnum((unsigned char)*p) && *p != '-') return -1;
+    }
+    if (repo_len < 1 || repo_len > 100) {
+        return -1;
+    }
+    for (p = slash + 1; p + 1 < end; p++) {
+        if (p[0] == '.' && p[1] == '.') return -1;
+    }
+    if (repo_len == 1 && slash[1] == '.') {
+        return -1;
+    }
+    if ((size_t)(end - start) + 1 > out_size) {
+        return -1;
+    }
+    memcpy(out, start, (size_t)(end - start));
+    out[end - start] = '\0';
+    return 0;
+}
+
+static int config_line_has_key(const char* line, const char* key) {
+    size_t key_len = strlen(key);
+
+    while (isspace((unsigned char)*line)) line++;
+    if (strncmp(line, key, key_len) != 0) {
+        return 0;
+    }
+    line += key_len;
+    while (*line == ' ' || *line == '\t') line++;
+    return *line == '=';
+}
+
+int config_set_value(const char* config_file, const char* key, const char* value) {
+    char tmp_path[512];
+    char line[512];
+    FILE* in;
+    FILE* out;
+    int replaced = 0;
+    int ok = 1;
+
+    if (!config_file || !key || !key[0] || !value ||
+        strpbrk(value, "\r\n") || strpbrk(key, "=\r\n")) {
+        return -1;
+    }
+    if (snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", config_file) >= (int)sizeof(tmp_path)) {
+        return -1;
+    }
+    out = fopen(tmp_path, "w");
+    if (!out) {
+        printf("%s: cannot write %s\n", THIS_FILE, tmp_path);
+        return -1;
+    }
+    in = fopen(config_file, "r");
+    while (in && fgets(line, sizeof(line), in)) {
+        if (!replaced && config_line_has_key(line, key)) {
+            ok &= fprintf(out, "%s=%s\n", key, value) > 0;
+            replaced = 1;
+            continue;
+        }
+        ok &= fputs(line, out) >= 0;
+        if (!strchr(line, '\n') && feof(in)) {   /* last line had no newline */
+            ok &= fputc('\n', out) != EOF;
+        }
+    }
+    if (in) {
+        fclose(in);
+    }
+    if (!replaced) {
+        ok &= fprintf(out, "%s=%s\n", key, value) > 0;
+    }
+    ok &= fflush(out) == 0;
+    ok &= fsync(fileno(out)) == 0;
+    ok &= fclose(out) == 0;
+    if (!ok || rename(tmp_path, config_file) != 0) {
+        unlink(tmp_path);
+        printf("%s: failed to save %s to %s\n", THIS_FILE, key, config_file);
+        return -1;
+    }
+    return 0;
 }

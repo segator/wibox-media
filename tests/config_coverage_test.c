@@ -339,13 +339,101 @@ static int test_video_osd_keys(void)
     return 0;
 }
 
+static int test_github_repo_validation(void)
+{
+    static const char *valid[] = {
+        "segator/wibox-media", "a/b", "Owner-1/repo.name_x", "a-b/.github",
+        "o/.x", "o/x.", "o/-", "o/_",
+    };
+    static const char *invalid[] = {
+        "", "   ", "segator", "/repo", "owner/", "owner/repo/extra", "owner//repo",
+        "https://github.com/owner/repo", "github.com/owner/repo", "owner/re po",
+        "own er/repo", "-owner/repo", "owner-/repo", "ow_ner/repo", "ow.ner/repo",
+        "owner/.", "owner/..", "owner/a..b", "owner/repo?x", "owner/repo#x",
+        "owner:x/repo", "owner/repo\n/x", "git@github.com:owner/repo",
+    };
+    char out[128];
+    char long_owner[64];
+    char long_repo[160];
+    size_t i;
+
+    for (i = 0; i < sizeof(valid) / sizeof(valid[0]); i++) {
+        CHECK(config_validate_github_repo(valid[i], out, sizeof(out)) == 0);
+        CHECK(strcmp(out, valid[i]) == 0);
+    }
+    for (i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        strcpy(out, "untouched");
+        CHECK(config_validate_github_repo(invalid[i], out, sizeof(out)) == -1);
+        CHECK(strcmp(out, "untouched") == 0);
+    }
+    CHECK(config_validate_github_repo(NULL, out, sizeof(out)) == -1);
+    CHECK(config_validate_github_repo("a/b", NULL, sizeof(out)) == -1);
+    CHECK(config_validate_github_repo("a/b", out, 3) == -1);   /* no room for NUL */
+    CHECK(config_validate_github_repo(" \t acme/fork \r\n", out, sizeof(out)) == 0);
+    CHECK(strcmp(out, "acme/fork") == 0);
+
+    /* Length limits: owner 39, repo 100. */
+    memset(long_owner, 'o', 39);
+    strcpy(long_owner + 39, "/r");
+    CHECK(config_validate_github_repo(long_owner, out, sizeof(out)) == 0);
+    memset(long_owner, 'o', 40);
+    strcpy(long_owner + 40, "/r");
+    CHECK(config_validate_github_repo(long_owner, out, sizeof(out)) == -1);
+    strcpy(long_repo, "o/");
+    memset(long_repo + 2, 'r', 100);
+    long_repo[102] = '\0';
+    CHECK(config_validate_github_repo(long_repo, out, sizeof(out)) == 0);
+    long_repo[102] = 'r';
+    long_repo[103] = '\0';
+    CHECK(config_validate_github_repo(long_repo, out, sizeof(out)) == -1);
+    return 0;
+}
+
+static int test_config_set_value(void)
+{
+    char path[] = "/tmp/wibox-config-set-XXXXXX";
+    char tmp_path[64];
+    char contents[512];
+    wibox_config_t config;
+    FILE *fp;
+    size_t len;
+
+    CHECK(write_config(path, "# comment\nsip_port=5070\n firmware_update_repo = old/repo\n"
+                             "mqtt_enabled=1") == 0);
+    CHECK(config_set_value(path, "firmware_update_repo", "acme/fork") == 0);
+    fp = fopen(path, "r");
+    CHECK(fp != NULL);
+    len = fread(contents, 1, sizeof(contents) - 1, fp);
+    fclose(fp);
+    contents[len] = '\0';
+    CHECK(strcmp(contents, "# comment\nsip_port=5070\nfirmware_update_repo=acme/fork\n"
+                           "mqtt_enabled=1\n") == 0);
+    CHECK(config_load(path, &config) == 0);
+    CHECK_STR(config, firmware_update_repo, "acme/fork");
+    CHECK_INT(config, sip_port, 5070);
+
+    /* Missing key: appended. Similar key prefixes are not matched. */
+    CHECK(config_set_value(path, "firmware_update", "x") == 0);
+    CHECK(config_load(path, &config) == 0);
+    CHECK_STR(config, firmware_update_repo, "acme/fork");
+    CHECK(config_set_value(path, "bad", "a\nb") == -1);
+    CHECK(config_set_value(NULL, "k", "v") == -1);
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+    CHECK(access(tmp_path, F_OK) != 0);
+    CHECK(config_set_value("/nonexistent-dir/sip_media.conf", "k", "v") == -1);
+    unlink(path);
+    return 0;
+}
+
 int main(void)
 {
     if (test_defaults_and_missing_file() != 0 ||
         test_all_supported_keys() != 0 ||
         test_parse_errors_and_repo_passthrough() != 0 ||
         test_video_secondary_clamp() != 0 ||
-        test_video_osd_keys() != 0) {
+        test_video_osd_keys() != 0 ||
+        test_github_repo_validation() != 0 ||
+        test_config_set_value() != 0) {
         return 1;
     }
     printf("RESULT config_coverage PASS\n");

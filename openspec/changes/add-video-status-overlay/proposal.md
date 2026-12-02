@@ -16,8 +16,8 @@ encoder's hardware OSD so viewers know what is happening.
   `sip_media.conf`, exposed as Home Assistant switch, number and text entities
   with `entity_category: config`.
 - Line closed: idle text. Line opened by any owner: connecting text for
-  `video_osd_connecting_ms`, then no band. Hall camera switch while open:
-  connecting text again.
+  `video_osd_connecting_ms`, then no band. A hall camera switch while open is
+  not a line open: no connecting text.
 - Texts are UTF-8 (max 32 characters), rendered at runtime with a committed
   public-domain 8x8 bitmap font (ASCII, Latin-1, `…`; others as `?`).
 - One generic notify hook (`video_osd_notify_line`) in the line-state setter,

@@ -30,8 +30,8 @@ line open, later                 -> none
 ```
 
 Only transitions count: a repeated open keeps the original deadline. A hall
-camera switch calls `video_osd_notify_source_changed()`, which restarts the
-connecting time while the line is open.
+camera switch is not a line open and does not show the connecting text again
+(the daemon does not call `video_osd_notify_source_changed()`).
 
 ## Rendering
 

@@ -10,6 +10,7 @@ static int test_reboot(int command);
 static void test_sync(void);
 
 #define WIFI_AP_REQUEST_PATH "/tmp/wibox-orchestration-ap-request"
+#define MONITOR_LINE_MARKER_PATH "/tmp/wibox-orchestration-monitor-line"
 #define system test_system
 #define reboot test_reboot
 #define sync test_sync
@@ -1594,6 +1595,103 @@ static void test_main_camera_sip_handover_and_f1(void) {
     CHECK(intercom_log_matches(expected, 4));
 }
 
+static int monitor_marker_exists(void) {
+    return access(MONITOR_LINE_MARKER_PATH, F_OK) == 0;
+}
+
+static void create_monitor_marker(void) {
+    FILE *fp = fopen(MONITOR_LINE_MARKER_PATH, "w");
+    CHECK(fp != NULL);
+    fclose(fp);
+}
+
+/* The street-camera hold leaves a marker while it owns the line. */
+static void test_main_camera_line_marker(void) {
+    static const unsigned char hangup1[4] = {0xfb, 0x13, 0x01, 0x1f};
+
+    unlink(MONITOR_LINE_MARKER_PATH);
+    reset_records();
+    app_config.monitor_enabled = 1;
+    app_config.monitor_max_seconds = 20;
+    CHECK(request_main_camera(1, "test") == 1);
+    CHECK(monitor_marker_exists());
+    CHECK(request_main_camera(0, "test") == 1);
+    CHECK(!monitor_marker_exists());
+
+    /* Line closed by someone else, or a SIP hand-over: removed too. */
+    CHECK(request_main_camera(1, "test") == 1);
+    CHECK(monitor_marker_exists());
+    handle_uart_frame(hangup1);
+    CHECK(!monitor_marker_exists());
+    CHECK(request_main_camera(1, "test") == 1);
+    monitor_handover("test");
+    CHECK(!monitor_marker_exists());
+    close_intercom_call("test");
+
+    /* Refused or failed opens never leave one. */
+    reset_records();
+    app_config.monitor_enabled = 1;
+    intercom_fail_command = INTERCOM_CMD_START_CALL;
+    CHECK(request_main_camera(1, "test") == -1);
+    CHECK(!monitor_marker_exists());
+    intercom_fail_command = -1;
+}
+
+/* Start-up: F1 OFF always; STOP_CALL once only for a leftover hold marker. */
+static void test_startup_line_recovery(void) {
+    unlink(MONITOR_LINE_MARKER_PATH);
+    reset_records();
+    startup_line_recovery();
+    CHECK(intercom_count(INTERCOM_CMD_F1_OFF) == 1);
+    CHECK(intercom_count(INTERCOM_CMD_STOP_CALL) == 0);
+
+    reset_records();
+    create_monitor_marker();
+    startup_line_recovery();
+    CHECK(intercom_count(INTERCOM_CMD_F1_OFF) == 1);
+    CHECK(intercom_count(INTERCOM_CMD_STOP_CALL) == 1);
+    CHECK(!get_call_active_status());
+    CHECK(!monitor_marker_exists());
+    startup_line_recovery();               /* only once */
+    CHECK(intercom_count(INTERCOM_CMD_STOP_CALL) == 1);
+
+    /* A call is active: leave the line alone, still drop the marker. */
+    reset_records();
+    CHECK(ensure_intercom_call_open("test") == 1);
+    create_monitor_marker();
+    startup_line_recovery();
+    CHECK(intercom_count(INTERCOM_CMD_STOP_CALL) == 0);
+    CHECK(get_call_active_status());
+    CHECK(!monitor_marker_exists());
+    close_intercom_call("test");
+}
+
+/* A validated Firmware Update Repository is saved to the loaded config. */
+static void test_firmware_update_repo_persist(void) {
+    static const char path[] = "/tmp/wibox-orchestration-conf";
+    wibox_config_t loaded;
+    FILE *fp;
+
+    reset_records();
+    fp = fopen(path, "w");
+    CHECK(fp != NULL);
+    fputs("sip_port=5070\nfirmware_update_repo=segator/wibox-media\n", fp);
+    fclose(fp);
+    app_config_path = path;
+    CHECK(mqtt_set_firmware_update_repo_callback("acme/fork", NULL) == 0);
+    CHECK(strcmp(app_config.firmware_update_repo, "acme/fork") == 0);
+    CHECK(config_load(path, &loaded) == 0);
+    CHECK(strcmp(loaded.firmware_update_repo, "acme/fork") == 0);
+    CHECK(loaded.sip_port == 5070);
+    unlink(path);
+
+    /* Save failure: reported, nothing changed. */
+    app_config_path = "/nonexistent-dir/sip_media.conf";
+    CHECK(mqtt_set_firmware_update_repo_callback("other/repo", NULL) == -1);
+    CHECK(strcmp(app_config.firmware_update_repo, "acme/fork") == 0);
+    app_config_path = CONFIG_FILE;
+}
+
 static int osd_stub_ok(void *ctx) { (void)ctx; return 0; }
 static int osd_stub_show(void *ctx, const video_osd_bitmap_t *bitmap) {
     (void)ctx;
@@ -1647,14 +1745,17 @@ static void test_video_osd_line_hooks(void) {
     CHECK(osd_tick(&driver, 0) == VIDEO_OSD_OVERLAY_IDLE);
     app_config.monitor_enabled = 0;
 
-    /* Hall camera switch while the line is open restarts "connecting". */
+    /* Switching to the hall camera (and back) is not a line open: the
+     * "connecting" text is not shown again. */
     reset_records();
     app_config.video_secondary_enabled = 1;
     app_config.video_secondary_max_ms = 5000;
     CHECK(ensure_intercom_call_open("test") == 1);
     CHECK(osd_tick(&driver, 10000) == VIDEO_OSD_OVERLAY_NONE);
     CHECK(request_secondary_camera(0, "test") == 1);
-    CHECK(osd_tick(&driver, 0) == VIDEO_OSD_OVERLAY_CONNECTING);
+    CHECK(osd_tick(&driver, 10000) == VIDEO_OSD_OVERLAY_NONE);
+    CHECK(secondary_camera_revert(current_secondary_generation(), "test") == 1);
+    CHECK(osd_tick(&driver, 10000) == VIDEO_OSD_OVERLAY_NONE);
     close_intercom_call("test");
     CHECK(osd_tick(&driver, 0) == VIDEO_OSD_OVERLAY_IDLE);
     app_config.video_secondary_enabled = 0;
@@ -1713,6 +1814,9 @@ int main(void) {
     test_main_camera_timeout_and_stop();
     test_main_camera_ring_releases_bus();
     test_main_camera_sip_handover_and_f1();
+    test_main_camera_line_marker();
+    test_startup_line_recovery();
+    test_firmware_update_repo_persist();
     test_vds_address_write_guard();
     test_backchannel_gate();
     test_rtsp_line_hold_settings();

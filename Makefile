@@ -119,7 +119,7 @@ test-sip-calling:
 
 test-sip-media-orchestration:
 	@set -e; bin=/tmp/wibox_sip_media_orchestration_test; \
-		trap 'rm -f "$$bin" /tmp/wibox-orchestration-test.pipe' EXIT; \
+		trap 'rm -f "$$bin" /tmp/wibox-orchestration-test.pipe /tmp/wibox-orchestration-monitor-line /tmp/wibox-orchestration-conf /tmp/wibox-orchestration-conf.tmp' EXIT; \
 		$(CC) -Wall -Wextra -Werror -std=gnu99 -pthread \
 			-Itests/fakes -Isrc/sip_media \
 			tests/sip_media_orchestration_test.c tests/fake_pjsip.c \

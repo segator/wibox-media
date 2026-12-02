@@ -42,6 +42,8 @@ typedef struct {
     void (*set_int_setting)(const char* key, int value, void* user_data);
     /* Table-driven text settings (see mqtt_text_settings in mqtt.c). */
     void (*set_text_setting)(const char* key, const char* value, void* user_data);
+    /* Saves a validated owner/repo to sip_media.conf; returns 0 on success. */
+    int (*set_firmware_update_repo)(const char* repo, void* user_data);
 } mqtt_callbacks_t;
 
 int mqtt_init(const wibox_config_t* app_config, const char* local_ip,

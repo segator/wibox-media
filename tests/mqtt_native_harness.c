@@ -112,6 +112,13 @@ static void on_text_setting(const char* key, const char* value, void* user_data)
     printf("CALLBACK text_setting %s=%s\n", key, value);
 }
 
+static int on_firmware_update_repo(const char* repo, void* user_data) {
+    (void)user_data;
+    printf("CALLBACK firmware_update_repo=%s\n", repo);
+    /* Simulates a failed save for this one value. */
+    return strcmp(repo, "unsaved/repo") == 0 ? -1 : 0;
+}
+
 static void on_vds_address(int address, void* user_data) {
     harness_state_t* state = (harness_state_t*)user_data;
     state->vds_write_count++;
@@ -300,6 +307,7 @@ int main(void) {
     callbacks.set_video_secondary_max_ms = on_secondary_max_ms;
     callbacks.set_int_setting = on_int_setting;
     callbacks.set_text_setting = on_text_setting;
+    callbacks.set_firmware_update_repo = on_firmware_update_repo;
     callbacks.set_vds_address = on_vds_address;
 
     if (mqtt_init(&config, "127.0.0.1", &callbacks, &state) != 0) {
