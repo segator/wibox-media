@@ -151,7 +151,25 @@ int main(void)
         CHECK(publish_count == previous_publish + 1);
     }
 
+    /* Variable-data frames (VDS address): checksum is the byte sum mod 240,
+     * which differs from the short rule once 0x0B + cmd + data >= 240. */
+    CHECK(intercom_send_frame(0x10, 0x04) == 0);
+    CHECK(last_write[0] == 0xFB && last_write[1] == 0x10 &&
+          last_write[2] == 0x04 && last_write[3] == 0x1F);
+    CHECK(strcmp(last_event, "raw_frame") == 0);
+    CHECK(memcmp(last_publish, last_write, 4) == 0);
+    CHECK(intercom_send_frame(0x10, 0xF0) == 0);
+    CHECK(last_write[3] == (unsigned char)((0xFB + 0x10 + 0xF0) % 240));
+    CHECK(last_write[3] == 0x1B);
+    write_result = 3;
+    CHECK(intercom_send_frame(0x10, 0x01) == -1);
+    write_result = 4;
+    open_result = -1;
+    CHECK(intercom_send_frame(0x10, 0x01) == -1);
+    open_result = 42;
+
     intercom_cleanup();
+    CHECK(intercom_send_frame(0x10, 0x04) == -1);
     CHECK(intercom_send_command(INTERCOM_CMD_UNLOCK_DOOR) == -1);
     CHECK(publish_contract_failed == 0);
     printf("RESULT intercom_hw_mock PASS commands=%zu\n",

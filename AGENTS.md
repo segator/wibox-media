@@ -51,6 +51,7 @@ For product/user context:
 - `docs/recovery.md`
 - `docs/sip_media.md`
 - `docs/homekit_scrypted.md`
+- `docs/vds-bus.md` and `docs/coexistence.md` (VDS bus, shared building line)
 - `docs/updates.md`
 - `docs/architecture.md`
 
