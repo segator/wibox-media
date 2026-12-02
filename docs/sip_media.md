@@ -285,8 +285,8 @@ an incoming attempt is cancelled before answer, the ring continues. With
 ### Hang-up after door unlock
 
 With `hangup_on_door_unlock=1`, an MQTT door unlock during a SIP call ends the
-call. `hangup_on_door_unlock_delay_ms` (HA number **Hang Up Delay After Door
-Unlock**, default `0` = immediately) keeps the call, and the visitor's video,
+call. `hangup_on_door_unlock_delay_ms` (HA number **Call Hang Up Delay After
+Door Unlock**, default `0` = immediately) keeps the call, and the visitor's video,
 for that long first. The delayed hang-up is skipped if that call already ended.
 - A video peer can request a keyframe with RTCP PLI/FIR sent to
   `video_rtp_port + 1` (default UDP 8003) or with SIP INFO
@@ -608,14 +608,14 @@ Small initial JPEG frames are discarded so the published snapshot is taken after
 the panel video has settled.
 
 Real outside-panel rings (`ALARM_REPORT`) also trigger an automatic snapshot.
-The daemon waits for `Ring Snapshot Delay` (`snapshot/ring_delay_ms`, default
+The daemon waits for `Snapshot Delay After Ring` (`snapshot/ring_delay_ms`, default
 `2000`, range `0..5000 ms`, step `500 ms`), then captures without sending
 `START_CALL` or `STOP_CALL`; the physical panel has already opened the video
 path for that ring. Manual snapshots still open a temporary panel context
 because cold captures without it produce a blue frame.
 
-The `Video Enabled`, `RTSP Enabled`, `Video Bitrate`, `Outgoing Call Timeout`
-and `Ring Snapshot Delay` entities are runtime configuration overrides. Without
+The `Video Enabled`, `Video RTSP Enabled`, `Video Bitrate`, `SIP Outgoing Call Timeout`
+and `Snapshot Delay After Ring` entities are runtime configuration overrides. Without
 retained MQTT commands or file overrides, the built-in defaults are
 `video_enabled=0`, `rtsp_enabled=0`, `video_bitrate_kbps=4096`,
 `outgoing_call_timeout=60` and `ring_snapshot_delay_ms=2000`. The boot default

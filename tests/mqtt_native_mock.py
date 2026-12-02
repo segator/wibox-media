@@ -347,6 +347,51 @@ def main():
                 print(f"discovered command topic not subscribed: {command_topic}",
                       file=sys.stderr)
                 return 1
+    # HA device-page grouping: only everyday actions stay in Controls, settings
+    # go to Configuration, metadata to Diagnostic. Names may change, unique_id
+    # (and therefore existing entity IDs) must not.
+    expected_categories = {
+        "open_door": None, "f1_function": None, "take_snapshot": None,
+        "snapshot": None, "media_state": None, "door_unlocked": None,
+        "video_enabled": "config", "video_bitrate": "config",
+        "rtsp_enabled": "config", "sip_outgoing_call_enabled": "config",
+        "outgoing_call_target": "config", "outgoing_call_timeout": "config",
+        "sip_allowed_peers": "config", "sip_incoming_calls_enabled": "config",
+        "sip_incoming_requires_ring": "config",
+        "sip_incoming_block_after_hangup": "config",
+        "call_forward_enabled": "config", "hangup_on_door_unlock": "config",
+        "hangup_on_door_unlock_delay": "config", "ring_snapshot_delay": "config",
+        "secondary_camera_enabled": "config", "secondary_camera_max_ms": "config",
+        "developer_mode": "config", "developer_simulate_ding": "config",
+        "developer_simulate_handset_answered": "config",
+        "developer_simulated_ding_opens_panel": "config", "reboot_device": "config",
+        "call_id": "diagnostic", "wifi_rssi": "diagnostic",
+        "firmware_version": "diagnostic", "firmware_commit": "diagnostic",
+        "firmware_build_timestamp": "diagnostic", "uart_event": "diagnostic",
+        "call_event": "diagnostic",
+    }
+    discovered = {}
+    for topic, payload in published:
+        if topic.startswith("homeassistant/") and payload:
+            try:
+                config = json.loads(payload)
+            except ValueError:
+                print(f"invalid discovery JSON on {topic}", file=sys.stderr)
+                return 1
+            discovered[config.get("unique_id")] = config
+    for object_id, category in expected_categories.items():
+        config = discovered.get(f"wibox_test_{object_id}")
+        if config is None:
+            print(f"missing discovery for {object_id}", file=sys.stderr)
+            return 1
+        if config.get("entity_category") != category:
+            print(f"{object_id}: entity_category={config.get('entity_category')!r}, "
+                  f"expected {category!r}", file=sys.stderr)
+            return 1
+    if discovered["wibox_test_rtsp_enabled"].get("name") != "Video RTSP Enabled" or \
+       discovered["wibox_test_outgoing_call_target"].get("name") != "SIP Outgoing Call Target":
+        print("entity names not regrouped by prefix", file=sys.stderr)
+        return 1
     if not any(topic == "homeassistant/switch/wibox_test_secondary_camera_enabled/config" and
                '"command_topic":"wibox/test/camera/secondary/enabled/set"' in payload
                for topic, payload in published):

@@ -45,6 +45,23 @@ when enabled, firmware-update entities.
 - THEN all enabled capability entities share one device identity
 - AND disabled firmware-update entities are removed
 
+### Requirement: Home Assistant entity grouping
+
+Discovery SHALL leave only everyday actions (Open Door, F1 Function, Take
+Snapshot, Show Hall Camera) and live state (Media State, Door Unlocked,
+Snapshot) without an `entity_category`. Settings, developer tools, reboot and
+firmware-update actions SHALL use `entity_category: config`; firmware metadata,
+WiFi RSSI, Call ID and the UART/call event entities SHALL use
+`entity_category: diagnostic`. Renames SHALL keep `unique_id` and topics
+unchanged.
+
+#### Scenario: Device page is grouped
+
+- GIVEN MQTT connects
+- WHEN retained discovery is sent
+- THEN each entity carries the category above
+- AND existing Home Assistant entity IDs are preserved
+
 ### Requirement: Retained state and edge events
 
 Current configuration and state topics SHALL be retained. `uart/event` and

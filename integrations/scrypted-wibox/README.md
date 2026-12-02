@@ -52,7 +52,7 @@ and runs them with `node --test`. The ffmpeg tests are skipped when `ffmpeg` is 
 Settings are read again on every `startIntercom`, and the doorbell and lock listeners are
 registered again on every settings change, so changes need no plugin reload.
 
-When you use **Door Lock Device**, turn the WiBox **Hang Up on Door Unlock** switch
+When you use **Door Lock Device**, turn the WiBox **Call Hang Up on Door Unlock** switch
 (`hangup_on_door_unlock`) OFF. Otherwise the WiBox hangs up as soon as the door opens and the
 plugin's delay never applies.
 

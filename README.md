@@ -153,7 +153,7 @@ except where noted.
 | `sip_incoming_calls_enabled` (SIP Incoming Calls Enabled) | `1` | Auto-answer direct incoming calls, or decline them with `603`. |
 | `sip_incoming_requires_ring_ms` (SIP Incoming Requires Ring Within) | `0` (off) | Ring guard: accept a new incoming call only this long after a panel ring. `90000` is recommended, because answering opens the shared building line. |
 | `sip_incoming_block_after_hangup_ms` (SIP Incoming Blocked After Hang-up) | `0` (off) | No-reanswer window: refuse new calls this long after the WiBox itself hung up (door unlock, panel, handset), e.g. `10000`. |
-| `hangup_on_door_unlock_delay_ms` (Hang Up Delay After Door Unlock) | `0` | With `hangup_on_door_unlock=1`, keep the call, and the visitor's video, this long after an MQTT unlock. |
+| `hangup_on_door_unlock_delay_ms` (Call Hang Up Delay After Door Unlock) | `0` | With `hangup_on_door_unlock=1`, keep the call, and the visitor's video, this long after an MQTT unlock. |
 | `developer_simulated_ding_opens_panel` (Developer Simulated DING Opens Panel) | `0` | A simulated `DING` no longer sends `START_CALL`, so it does not occupy the building line. Set to `1` only on a bench. |
 
 Other behaviour:
@@ -164,7 +164,7 @@ Other behaviour:
 - A doorbell ring stays `ringing` until the handset answers, the panel hangs up,
   a call is established or the ring timeout expires, even if the outgoing SIP
   call fails (e.g. `404`).
-- The **Hang Up on Door Unlock** switch now works from Home Assistant. In
+- The **Call Hang Up on Door Unlock** switch now works from Home Assistant. In
   v0.18.x its command topic was not subscribed.
 
 Details: [Runtime](docs/sip_media.md#sip-peer-scoping). For the Apple Home

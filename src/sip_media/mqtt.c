@@ -564,9 +564,16 @@ static void discovery_topic(char* out, size_t out_size,
     snprintf(out, out_size, "%s/%s/%s/config", mqtt_state.ha_prefix, component, uid);
 }
 
+static void category_json(char* out, size_t out_size, const char* entity_category) {
+    out[0] = '\0';
+    if (entity_category && entity_category[0]) {
+        snprintf(out, out_size, "\"entity_category\":\"%s\",", entity_category);
+    }
+}
+
 static void publish_sensor_config(const char* object_id, const char* name,
                                   const char* state_suffix, const char* device_class,
-                                  const char* icon) {
+                                  const char* icon, const char* entity_category) {
     char topic[256];
     char state_topic[256];
     char uid[192];
@@ -574,6 +581,7 @@ static void publish_sensor_config(const char* object_id, const char* name,
     char payload[2048];
     char class_part[128] = "";
     char icon_part[128] = "";
+    char category_part[64];
 
     discovery_topic(topic, sizeof(topic), "sensor", object_id);
     topic_path(state_topic, sizeof(state_topic), state_suffix);
@@ -586,11 +594,13 @@ static void publish_sensor_config(const char* object_id, const char* name,
     if (icon && icon[0]) {
         snprintf(icon_part, sizeof(icon_part), "\"icon\":\"mdi:%s\",", icon);
     }
+    category_json(category_part, sizeof(category_part), entity_category);
 
     snprintf(payload, sizeof(payload),
              "{\"name\":\"%s\",\"unique_id\":\"%s\",\"state_topic\":\"%s\","
-             "\"availability_topic\":\"%s\",%s%s%s}",
-             name, uid, state_topic, mqtt_state.base_topic, class_part, icon_part, dev);
+             "\"availability_topic\":\"%s\",%s%s%s%s}",
+             name, uid, state_topic, mqtt_state.base_topic, class_part, icon_part,
+             category_part, dev);
     mqtt_publish_raw(topic, payload, 1);
 }
 
@@ -616,7 +626,7 @@ static void publish_uart_event_config(void) {
              "\"hang_up_1\",\"physical_handset_answered\",\"push_state_0\",\"push_state_1\","
              "\"mcu_state_0\",\"mcu_state_1\",\"cmd_down_long_1\","
              "\"cmd_down_long_2\",\"start_call_panel2\",\"unknown_fb\"],"
-             "\"icon\":\"mdi:serial-port\",%s}",
+             "\"entity_category\":\"diagnostic\",\"icon\":\"mdi:serial-port\",%s}",
              uid, state_topic, mqtt_state.base_topic, dev);
     mqtt_publish_raw(topic, payload, 1);
 }
@@ -641,14 +651,15 @@ static void publish_call_event_config(void) {
              "\"established\",\"sip_ended\",\"sip_failed\",\"sip_cancelled\","
              "\"physical_handset_answered\",\"hang_up_0\",\"hang_up_1\","
              "\"door_opened\",\"timeout\"],"
-             "\"icon\":\"mdi:phone-log\",%s}",
+             "\"entity_category\":\"diagnostic\",\"icon\":\"mdi:phone-log\",%s}",
              uid, state_topic, mqtt_state.base_topic, dev);
     mqtt_publish_raw(topic, payload, 1);
 }
 
 static void publish_number_config(const char* object_id, const char* name,
                                   const char* topic_suffix, int min, int max,
-                                  int step, const char* unit, const char* icon) {
+                                  int step, const char* unit, const char* icon,
+                                  const char* entity_category) {
     char topic[256];
     char state_topic[256];
     char command_topic[256];
@@ -657,6 +668,7 @@ static void publish_number_config(const char* object_id, const char* name,
     char payload[2048];
     char unit_part[96] = "";
     char icon_part[96] = "";
+    char category_part[64];
 
     discovery_topic(topic, sizeof(topic), "number", object_id);
     topic_path(state_topic, sizeof(state_topic), topic_suffix);
@@ -671,14 +683,15 @@ static void publish_number_config(const char* object_id, const char* name,
     if (icon && icon[0]) {
         snprintf(icon_part, sizeof(icon_part), "\"icon\":\"mdi:%s\",", icon);
     }
+    category_json(category_part, sizeof(category_part), entity_category);
 
     snprintf(payload, sizeof(payload),
              "{\"name\":\"%s\",\"unique_id\":\"%s\","
              "\"state_topic\":\"%s\",\"command_topic\":\"%s\","
              "\"min\":%d,\"max\":%d,\"step\":%d,\"mode\":\"slider\","
-             "\"retain\":true,\"availability_topic\":\"%s\",%s%s%s}",
+             "\"retain\":true,\"availability_topic\":\"%s\",%s%s%s%s}",
              name, uid, state_topic, command_topic, min, max, step,
-             mqtt_state.base_topic, unit_part, icon_part, dev);
+             mqtt_state.base_topic, unit_part, icon_part, category_part, dev);
     mqtt_publish_raw(topic, payload, 1);
 }
 
@@ -700,10 +713,11 @@ static void publish_outgoing_call_target_config(void) {
     device_json(dev, sizeof(dev));
 
     snprintf(payload, sizeof(payload),
-             "{\"name\":\"Outgoing Call Target\",\"unique_id\":\"%s\","
+             "{\"name\":\"SIP Outgoing Call Target\",\"unique_id\":\"%s\","
              "\"state_topic\":\"%s\",\"command_topic\":\"%s\","
              "\"mode\":\"text\",\"max\":255,\"retain\":true,"
-             "\"availability_topic\":\"%s\",\"icon\":\"mdi:phone-dial\",%s}",
+             "\"availability_topic\":\"%s\","
+             "\"entity_category\":\"config\",\"icon\":\"mdi:phone-dial\",%s}",
              uid, state_topic, command_topic, availability_topic, dev);
     mqtt_publish_raw(topic, payload, 1);
 }
@@ -724,11 +738,13 @@ static void publish_outgoing_call_timeout_config(void) {
     device_json(dev, sizeof(dev));
 
     snprintf(payload, sizeof(payload),
-             "{\"name\":\"Outgoing Call Timeout\",\"unique_id\":\"%s\","
+             "{\"name\":\"SIP Outgoing Call Timeout\",\"unique_id\":\"%s\","
              "\"state_topic\":\"%s\",\"command_topic\":\"%s\","
              "\"min\":10,\"max\":120,\"step\":5,\"mode\":\"slider\","
              "\"retain\":true,\"availability_topic\":\"%s\","
-             "\"unit_of_measurement\":\"s\",\"icon\":\"mdi:timer-outline\",%s}",
+             ""
+             "\"entity_category\":\"config\",\"unit_of_measurement\":\"s\","
+             "\"icon\":\"mdi:timer-outline\",%s}",
              uid, state_topic, command_topic, mqtt_state.base_topic, dev);
     mqtt_publish_raw(topic, payload, 1);
 }
@@ -826,7 +842,8 @@ static void publish_secondary_camera_settings_config(void) {
 
     publish_number_config("secondary_camera_max_ms", "Hall Camera Duration",
                           "camera/secondary/max_ms", VIDEO_SECONDARY_MIN_MS,
-                          VIDEO_SECONDARY_MAX_MS, 500, "ms", "timer-outline");
+                          VIDEO_SECONDARY_MAX_MS, 500, "ms", "timer-outline",
+                          "config");
 }
 
 static void publish_reboot_button_availability(void) {
@@ -875,7 +892,8 @@ static void publish_developer_simulate_ding_button_config(void) {
     snprintf(payload, sizeof(payload),
              "{\"name\":\"Developer Simulate Ding\",\"unique_id\":\"%s\","
              "\"command_topic\":\"%s\",\"payload_press\":\"PRESS\","
-             "\"availability_topic\":\"%s\",\"icon\":\"mdi:bug-play\",%s}",
+             "\"availability_topic\":\"%s\","
+             "\"entity_category\":\"config\",\"icon\":\"mdi:bug-play\",%s}",
              uid, command_topic, availability_topic, dev);
     mqtt_publish_raw(topic, payload, 1);
 }
@@ -899,7 +917,8 @@ static void publish_developer_simulate_handset_answered_button_config(void) {
     snprintf(payload, sizeof(payload),
              "{\"name\":\"Developer Simulate Handset Answered\",\"unique_id\":\"%s\","
              "\"command_topic\":\"%s\",\"payload_press\":\"PRESS\","
-             "\"availability_topic\":\"%s\",\"icon\":\"mdi:phone-in-talk\",%s}",
+             "\"availability_topic\":\"%s\","
+             "\"entity_category\":\"config\",\"icon\":\"mdi:phone-in-talk\",%s}",
              uid, command_topic, availability_topic, dev);
     mqtt_publish_raw(topic, payload, 1);
 }
@@ -922,7 +941,8 @@ static void publish_developer_mode_switch_config(void) {
              "{\"name\":\"Developer Mode\",\"unique_id\":\"%s\","
              "\"state_topic\":\"%s\",\"command_topic\":\"%s\","
              "\"payload_on\":\"ON\",\"payload_off\":\"OFF\","
-             "\"availability_topic\":\"%s\",\"icon\":\"mdi:developer-board\",%s}",
+             "\"availability_topic\":\"%s\","
+             "\"entity_category\":\"config\",\"icon\":\"mdi:developer-board\",%s}",
              uid, state_topic, command_topic, mqtt_state.base_topic, dev);
     mqtt_publish_raw(topic, payload, 1);
 }
@@ -987,7 +1007,8 @@ static void publish_firmware_update_button_config(void) {
     snprintf(payload, sizeof(payload),
              "{\"name\":\"Firmware Update Install\",\"unique_id\":\"%s\","
              "\"command_topic\":\"%s\",\"payload_press\":\"PRESS\","
-             "\"availability_topic\":\"%s\",\"icon\":\"mdi:update\",%s}",
+             "\"availability_topic\":\"%s\","
+             "\"entity_category\":\"config\",\"icon\":\"mdi:update\",%s}",
              uid, command_topic, availability_topic, dev);
     mqtt_publish_raw(topic, payload, 1);
 }
@@ -1007,7 +1028,8 @@ static void publish_firmware_update_refresh_button_config(void) {
     snprintf(payload, sizeof(payload),
              "{\"name\":\"Firmware Update Refresh\",\"unique_id\":\"%s\","
              "\"command_topic\":\"%s\",\"payload_press\":\"PRESS\","
-             "\"availability_topic\":\"%s\",\"icon\":\"mdi:refresh\",%s}",
+             "\"availability_topic\":\"%s\","
+             "\"entity_category\":\"config\",\"icon\":\"mdi:refresh\",%s}",
              uid, command_topic, mqtt_state.base_topic, dev);
     mqtt_publish_raw(topic, payload, 1);
 }
@@ -1027,7 +1049,8 @@ static void publish_firmware_update_binary_sensor_config(void) {
     snprintf(payload, sizeof(payload),
              "{\"name\":\"Firmware Update Available\",\"unique_id\":\"%s\","
              "\"state_topic\":\"%s\",\"payload_on\":\"ON\",\"payload_off\":\"OFF\","
-             "\"availability_topic\":\"%s\",\"icon\":\"mdi:update\",%s}",
+             "\"availability_topic\":\"%s\","
+             "\"entity_category\":\"diagnostic\",\"icon\":\"mdi:update\",%s}",
              uid, state_topic, mqtt_state.base_topic, dev);
     mqtt_publish_raw(topic, payload, 1);
 }
@@ -1047,7 +1070,7 @@ static void publish_firmware_update_version_config(void) {
     snprintf(payload, sizeof(payload),
              "{\"name\":\"Firmware Update Version\",\"unique_id\":\"%s\","
              "\"state_topic\":\"%s\",\"availability_topic\":\"%s\","
-             "\"icon\":\"mdi:tag\",%s}",
+             "\"entity_category\":\"diagnostic\",\"icon\":\"mdi:tag\",%s}",
              uid, state_topic, mqtt_state.base_topic, dev);
     mqtt_publish_raw(topic, payload, 1);
 }
@@ -1070,7 +1093,8 @@ static void publish_video_switch_config(void) {
              "{\"name\":\"Video Enabled\",\"unique_id\":\"%s\","
              "\"state_topic\":\"%s\",\"command_topic\":\"%s\","
              "\"availability_topic\":\"%s\",\"payload_on\":\"ON\","
-             "\"payload_off\":\"OFF\",\"retain\":true,\"icon\":\"mdi:video\",%s}",
+             "\"payload_off\":\"OFF\",\"retain\":true,"
+             "\"entity_category\":\"config\",\"icon\":\"mdi:video\",%s}",
              uid, state_topic, command_topic, mqtt_state.base_topic, dev);
     mqtt_publish_raw(topic, payload, 1);
 }
@@ -1090,10 +1114,11 @@ static void publish_rtsp_switch_config(void) {
     device_json(dev, sizeof(dev));
 
     snprintf(payload, sizeof(payload),
-             "{\"name\":\"RTSP Enabled\",\"unique_id\":\"%s\","
+             "{\"name\":\"Video RTSP Enabled\",\"unique_id\":\"%s\","
              "\"state_topic\":\"%s\",\"command_topic\":\"%s\","
              "\"availability_topic\":\"%s\",\"payload_on\":\"ON\","
-             "\"payload_off\":\"OFF\",\"retain\":true,\"icon\":\"mdi:cctv\",%s}",
+             "\"payload_off\":\"OFF\",\"retain\":true,"
+             "\"entity_category\":\"config\",\"icon\":\"mdi:cctv\",%s}",
              uid, state_topic, command_topic, mqtt_state.base_topic, dev);
     mqtt_publish_raw(topic, payload, 1);
 }
@@ -1116,7 +1141,8 @@ static void publish_sip_outgoing_call_switch_config(void) {
              "{\"name\":\"SIP Outgoing Call Enabled\",\"unique_id\":\"%s\","
              "\"state_topic\":\"%s\",\"command_topic\":\"%s\","
              "\"availability_topic\":\"%s\",\"payload_on\":\"ON\","
-             "\"payload_off\":\"OFF\",\"retain\":true,\"icon\":\"mdi:phone-outgoing\",%s}",
+             "\"payload_off\":\"OFF\",\"retain\":true,"
+             "\"entity_category\":\"config\",\"icon\":\"mdi:phone-outgoing\",%s}",
              uid, state_topic, command_topic, mqtt_state.base_topic, dev);
     mqtt_publish_raw(topic, payload, 1);
 }
@@ -1135,10 +1161,11 @@ static void publish_hangup_on_door_unlock_switch_config(void) {
     unique_id(uid, sizeof(uid), "hangup_on_door_unlock");
     device_json(dev, sizeof(dev));
     snprintf(payload, sizeof(payload),
-             "{\"name\":\"Hang Up on Door Unlock\",\"unique_id\":\"%s\","
+             "{\"name\":\"Call Hang Up on Door Unlock\",\"unique_id\":\"%s\","
              "\"state_topic\":\"%s\",\"command_topic\":\"%s\","
              "\"availability_topic\":\"%s\",\"payload_on\":\"ON\","
-             "\"payload_off\":\"OFF\",\"retain\":true,\"icon\":\"mdi:phone-hangup\",%s}",
+             "\"payload_off\":\"OFF\",\"retain\":true,"
+             "\"entity_category\":\"config\",\"icon\":\"mdi:phone-hangup\",%s}",
              uid, state_topic, command_topic, mqtt_state.base_topic, dev);
     mqtt_publish_raw(topic, payload, 1);
 }
@@ -1152,7 +1179,7 @@ static void publish_switch_config(const char* object_id, const char* name,
     char uid[192];
     char dev[512];
     char payload[2048];
-    char category_part[64] = "";
+    char category_part[64];
 
     discovery_topic(topic, sizeof(topic), "switch", object_id);
     topic_path(state_topic, sizeof(state_topic), topic_suffix);
@@ -1160,10 +1187,7 @@ static void publish_switch_config(const char* object_id, const char* name,
              mqtt_state.base_topic, topic_suffix);
     unique_id(uid, sizeof(uid), object_id);
     device_json(dev, sizeof(dev));
-    if (entity_category && entity_category[0]) {
-        snprintf(category_part, sizeof(category_part),
-                 "\"entity_category\":\"%s\",", entity_category);
-    }
+    category_json(category_part, sizeof(category_part), entity_category);
     snprintf(payload, sizeof(payload),
              "{\"name\":\"%s\",\"unique_id\":\"%s\","
              "\"state_topic\":\"%s\",\"command_topic\":\"%s\","
@@ -1175,13 +1199,15 @@ static void publish_switch_config(const char* object_id, const char* name,
 }
 
 static void publish_text_config(const char* object_id, const char* name,
-                                const char* topic_suffix, const char* icon) {
+                                const char* topic_suffix, const char* icon,
+                                const char* entity_category) {
     char topic[256];
     char state_topic[256];
     char command_topic[256];
     char uid[192];
     char dev[512];
     char payload[2048];
+    char category_part[64];
 
     discovery_topic(topic, sizeof(topic), "text", object_id);
     topic_path(state_topic, sizeof(state_topic), topic_suffix);
@@ -1189,12 +1215,14 @@ static void publish_text_config(const char* object_id, const char* name,
              mqtt_state.base_topic, topic_suffix);
     unique_id(uid, sizeof(uid), object_id);
     device_json(dev, sizeof(dev));
+    category_json(category_part, sizeof(category_part), entity_category);
     snprintf(payload, sizeof(payload),
              "{\"name\":\"%s\",\"unique_id\":\"%s\","
              "\"state_topic\":\"%s\",\"command_topic\":\"%s\","
              "\"mode\":\"text\",\"max\":255,\"retain\":true,"
-             "\"availability_topic\":\"%s\",\"icon\":\"mdi:%s\",%s}",
-             name, uid, state_topic, command_topic, mqtt_state.base_topic, icon, dev);
+             "\"availability_topic\":\"%s\",%s\"icon\":\"mdi:%s\",%s}",
+             name, uid, state_topic, command_topic, mqtt_state.base_topic,
+             category_part, icon, dev);
     mqtt_publish_raw(topic, payload, 1);
 }
 
@@ -1216,7 +1244,8 @@ static void publish_call_forward_switch_config(void) {
              "{\"name\":\"Call Forward Enabled\",\"unique_id\":\"%s\","
              "\"state_topic\":\"%s\",\"command_topic\":\"%s\","
              "\"availability_topic\":\"%s\",\"payload_on\":\"ON\","
-             "\"payload_off\":\"OFF\",\"icon\":\"mdi:phone-forward\",%s}",
+             "\"payload_off\":\"OFF\","
+             "\"entity_category\":\"config\",\"icon\":\"mdi:phone-forward\",%s}",
              uid, state_topic, command_topic, mqtt_state.base_topic, dev);
     mqtt_publish_raw(topic, payload, 1);
 }
@@ -1451,39 +1480,45 @@ void mqtt_publish_discovery(void) {
     publish_snapshot_image_config();
     publish_uart_event_config();
     publish_call_event_config();
-    publish_sensor_config("media_state", "Media State", "media/state", "", "phone");
-    publish_sensor_config("call_id", "Call ID", "call/id", "", "identifier");
-    publish_sensor_config("firmware_version", "Firmware Version", "firmware/version", "", "tag");
-    publish_sensor_config("firmware_commit", "Firmware Commit", "firmware/commit", "", "source-commit");
+    publish_sensor_config("media_state", "Media State", "media/state", "", "phone", NULL);
+    publish_sensor_config("call_id", "Call ID", "call/id", "", "identifier", "diagnostic");
+    publish_sensor_config("firmware_version", "Firmware Version", "firmware/version", "", "tag",
+                          "diagnostic");
+    publish_sensor_config("firmware_commit", "Firmware Commit", "firmware/commit", "",
+                          "source-commit", "diagnostic");
     publish_sensor_config("firmware_build_timestamp", "Firmware Build Timestamp",
-                          "firmware/build_timestamp", "timestamp", "clock-outline");
+                          "firmware/build_timestamp", "timestamp", "clock-outline",
+                          "diagnostic");
     publish_unlock_binary_sensor_config();
-    publish_sensor_config("wifi_rssi", "WiFi RSSI", "wifi/rssi", "signal_strength", "wifi");
+    publish_sensor_config("wifi_rssi", "WiFi RSSI", "wifi/rssi", "signal_strength", "wifi",
+                          "diagnostic");
     publish_video_switch_config();
     publish_rtsp_switch_config();
     publish_sip_outgoing_call_switch_config();
     publish_hangup_on_door_unlock_switch_config();
     publish_number_config("video_bitrate", "Video Bitrate", "video/bitrate_kbps",
-                          512, 4096, 256, "kbps", "video-high-definition");
+                          512, 4096, 256, "kbps", "video-high-definition", "config");
     publish_outgoing_call_target_config();
     publish_outgoing_call_timeout_config();
-    publish_number_config("ring_snapshot_delay", "Ring Snapshot Delay",
-                          "snapshot/ring_delay_ms", 0, 5000, 500, "ms", "timer-outline");
+    publish_number_config("ring_snapshot_delay", "Snapshot Delay After Ring",
+                          "snapshot/ring_delay_ms", 0, 5000, 500, "ms", "timer-outline",
+                          "config");
     publish_call_forward_switch_config();
     publish_text_config("sip_allowed_peers", "SIP Allowed Peers",
-                        "sip/allowed_peers", "shield-account");
+                        "sip/allowed_peers", "shield-account", "config");
     publish_switch_config("sip_incoming_calls_enabled", "SIP Incoming Calls Enabled",
-                          "sip/incoming_enabled", "phone-incoming", NULL);
+                          "sip/incoming_enabled", "phone-incoming", "config");
     publish_number_config("sip_incoming_requires_ring", "SIP Incoming Requires Ring Within",
                           "sip/incoming_requires_ring_ms", 0, 600000, 1000, "ms",
-                          "bell-ring-outline");
+                          "bell-ring-outline", "config");
     publish_number_config("sip_incoming_block_after_hangup",
                           "SIP Incoming Blocked After Hang-up",
                           "sip/incoming_block_after_hangup_ms", 0, 60000, 1000, "ms",
-                          "phone-cancel");
-    publish_number_config("hangup_on_door_unlock_delay", "Hang Up Delay After Door Unlock",
+                          "phone-cancel", "config");
+    publish_number_config("hangup_on_door_unlock_delay",
+                          "Call Hang Up Delay After Door Unlock",
                           "call/hangup_on_door_unlock_delay_ms", 0, 30000, 500, "ms",
-                          "timer-sand");
+                          "timer-sand", "config");
     publish_switch_config("developer_simulated_ding_opens_panel",
                           "Developer Simulated DING Opens Panel",
                           "developer/simulated_ding_opens_panel", "phone-in-talk",
