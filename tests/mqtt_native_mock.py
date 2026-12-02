@@ -407,6 +407,8 @@ def main():
         "rtsp_backchannel_requires_line": "config",
         "audio_silence_recovery_enabled": "config",
         "audio_silence_reboot_enabled": "config",
+        "main_camera": None,
+        "monitor_enabled": "config", "monitor_max_seconds": "config",
     }
     discovered = {}
     for topic, payload in published:
@@ -478,6 +480,30 @@ def main():
     if not any(topic.endswith("_uart_event/config") and "start_call_panel2" in payload
                for topic, payload in published):
         print("missing PANEL2 UART event type in discovery", file=sys.stderr)
+        return 1
+    # Street camera on demand: button, settings and retained state.
+    if not any(topic == "homeassistant/button/wibox_test_main_camera/config" and
+               '"name":"Show Street Camera"' in payload and
+               '"command_topic":"wibox/test/camera/main/set"' in payload
+               for topic, payload in published):
+        print("missing street camera button discovery", file=sys.stderr)
+        return 1
+    if not any(topic == "homeassistant/switch/wibox_test_monitor_enabled/config" and
+               '"command_topic":"wibox/test/camera/main/enabled/set"' in payload
+               for topic, payload in published):
+        print("missing street camera enabled switch discovery", file=sys.stderr)
+        return 1
+    if not any(topic == "homeassistant/number/wibox_test_monitor_max_seconds/config" and
+               '"min":5,"max":60' in payload
+               for topic, payload in published):
+        print("missing street camera duration number discovery", file=sys.stderr)
+        return 1
+    if "wibox/test/camera/main/set" not in subscribed_topics:
+        print("street camera command topic not subscribed", file=sys.stderr)
+        return 1
+    if ("wibox/test/camera/main/state", "OFF") not in published or \
+       "wibox/test/camera/main/state" not in retained_topics:
+        print("missing retained street camera state", file=sys.stderr)
         return 1
     if not any(topic.endswith("_take_snapshot/config") for topic, _ in published):
         print("missing snapshot button Home Assistant discovery publish", file=sys.stderr)

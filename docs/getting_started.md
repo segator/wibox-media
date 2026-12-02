@@ -257,14 +257,14 @@ reboot
 
 When MQTT is configured, the daemon publishes Home Assistant discovery. The
 device page groups the entities by `entity_category`, and related settings
-share a name prefix (`SIP …`, `Call …`, `Video …`, `Audio …`, `Hall Camera …`,
+share a name prefix (`SIP …`, `Call …`, `Video …`, `Audio …`, `Hall Camera …`, `Street Camera …`,
 `VDS …`, `Developer …`, `Firmware …`) so they sort together:
 
 | Section | Entities |
 | --- | --- |
-| Controls | `Open Door`, `F1 Function`, `Take Snapshot`, `Show Hall Camera` (only with the hall camera enabled) |
+| Controls | `Open Door`, `F1 Function`, `Take Snapshot`, `Show Hall Camera` (only with the hall camera enabled), `Show Street Camera` |
 | Sensors | `Media State` (`idle`, `ringing`, `established`), `Door Unlocked` pulse, `Snapshot` image |
-| Configuration | `SIP Allowed Peers`, `SIP Incoming Calls Enabled`, `SIP Incoming Requires Ring Within`, `SIP Incoming Blocked After Hang-up`, `SIP Outgoing Call Enabled`, `SIP Outgoing Call Target`, `SIP Outgoing Call Timeout`, `Call Forward Enabled`, `Call Hang Up on Door Unlock`, `Call Hang Up Delay After Door Unlock`, `Video Enabled`, `Video Bitrate`, `Video RTSP Enabled`, `Video RTSP Viewers Open Intercom Line`, `Video RTSP Intercom Line Max Hold`, `Video RTSP Audio Backchannel`, `Video RTSP Backchannel Requires Open Line`, `Audio Silence Recovery`, `Audio Silence Reboot`, `Snapshot Delay After Ring`, `Hall Camera Enabled (experimental)`, `Hall Camera Duration`, `Developer Mode`, `Developer Simulate Ding`, `Developer Simulate Handset Answered`, `Developer Simulated DING Opens Panel`, `VDS Address Read`, `VDS Address Write Armed`, `VDS Address Write`, `Reboot Device`, `Firmware Update Install`, `Firmware Update Refresh` |
+| Configuration | `SIP Allowed Peers`, `SIP Incoming Calls Enabled`, `SIP Incoming Requires Ring Within`, `SIP Incoming Blocked After Hang-up`, `SIP Outgoing Call Enabled`, `SIP Outgoing Call Target`, `SIP Outgoing Call Timeout`, `Call Forward Enabled`, `Call Hang Up on Door Unlock`, `Call Hang Up Delay After Door Unlock`, `Video Enabled`, `Video Bitrate`, `Video RTSP Enabled`, `Video RTSP Viewers Open Intercom Line`, `Video RTSP Intercom Line Max Hold`, `Video RTSP Audio Backchannel`, `Video RTSP Backchannel Requires Open Line`, `Audio Silence Recovery`, `Audio Silence Reboot`, `Snapshot Delay After Ring`, `Hall Camera Enabled (experimental)`, `Hall Camera Duration`, `Street Camera On Demand Enabled`, `Street Camera On Demand Duration`, `Developer Mode`, `Developer Simulate Ding`, `Developer Simulate Handset Answered`, `Developer Simulated DING Opens Panel`, `VDS Address Read`, `VDS Address Write Armed`, `VDS Address Write`, `Reboot Device`, `Firmware Update Install`, `Firmware Update Refresh` |
 | Diagnostic | `Firmware Version`, `Firmware Commit`, `Firmware Build Timestamp`, `Firmware Update Available`, `Firmware Update Version`, `WiFi RSSI`, `Health`, `Health Detail`, `VDS Address`, `Call ID`, `Call Event`, `UART Event` |
 
 The firmware update entities exist only when firmware updates are enabled.

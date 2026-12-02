@@ -24,5 +24,7 @@ void prometheus_inc_uart_push_state(void);
 void prometheus_inc_uart_f1(void);
 void prometheus_inc_secondary_camera_switch(void);
 void prometheus_inc_secondary_camera_refused(void);
+void prometheus_inc_main_camera_request(void);
+void prometheus_inc_main_camera_refused(void);
 
 #endif

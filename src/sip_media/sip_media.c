@@ -116,6 +116,14 @@ static pthread_mutex_t secondary_camera_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int secondary_camera_active = 0;
 static unsigned int secondary_camera_generation = 0;
 #define SECONDARY_CAMERA_REVERT_POLL_MS 50
+/*
+ * Street camera on demand ("monitor"). The generation counter invalidates the
+ * pending stop timer whenever the monitor ends for any reason. monitor_mutex
+ * is never held while calling into the intercom helpers.
+ */
+static pthread_mutex_t monitor_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int monitor_active = 0;
+static unsigned int monitor_generation = 0;
 /* Guards rtsp_line_opened_by_us. Lock order: rtsp_line_mutex before
  * intercom_command_mutex (taken inside ensure_intercom_call_open); nothing
  * acquires them the other way round. */
@@ -406,6 +414,12 @@ static int request_secondary_camera(int duration_ms, const char* source);
 static int secondary_camera_revert(unsigned int generation, const char* reason);
 static void secondary_camera_cancel(const char* reason);
 static int secondary_camera_is_active(void);
+static int request_main_camera(int show, const char* source);
+static void monitor_line_closed(const char* reason);
+static void monitor_handover(const char* reason);
+static int monitor_stop(const char* reason, const char* state_reason);
+static int monitor_is_active(void);
+static void mqtt_request_main_camera_callback(int show, void* user_data);
 static void mqtt_request_secondary_camera_callback(int duration_ms, void* user_data);
 static void mqtt_set_video_secondary_enabled_callback(int enabled, void* user_data);
 static void mqtt_set_video_secondary_max_ms_callback(int max_ms, void* user_data);
@@ -938,6 +952,8 @@ static void on_call_state_change(sip_call_state_t old_state, sip_call_state_t ne
             PJ_LOG(3,(THIS_FILE, "Call established - simulated DING panel context already active"));
         } else if (get_call_active_status()) {
             PJ_LOG(3,(THIS_FILE, "Call established - intercom line already active, not sending START_CALL"));
+            /* A street-camera monitor holding the line hands it to the call. */
+            monitor_handover("sip-established");
         } else {
             PJ_LOG(3,(THIS_FILE, "Call established - sending START_CALL to intercom"));
             mute_audio_input_for_ms(app_config.audio_line_mute_ms, "intercom-start");
@@ -1862,8 +1878,10 @@ static void clear_intercom_call_state(const char* reason) {
               reason ? reason : "unknown"));
     simulated_ding_panel_context_active = 0;
     set_call_active_status(PJ_FALSE);
-    /* The line is closed: a pending PANEL2 revert must never send START. */
+    /* The line is closed: switch the hall camera (F1) off if it was on. */
     secondary_camera_cancel(reason);
+    /* ...and a street-camera monitor no longer holds it. */
+    monitor_line_closed(reason);
     mqtt_publish_call_active(0);
     prometheus_set_call_active(0);
 }
@@ -1886,17 +1904,26 @@ static int close_intercom_call(const char* reason) {
 }
 
 /*
- * Secondary (hall) camera on intercom channel 2.
+ * Secondary (hall) camera via the F1 auxiliary output.
  *
- * Stock Sofia opens channel 2 ("PANEL2") with FB 14 11 30. Whether that frame
- * switches the video of an already open line or starts a new channel-2 call is
- * UNVERIFIED on hardware, so this path is opt-in and deliberately narrow:
+ * Verified on hardware: in this installation the hall camera is a video
+ * switcher wired to the F1 output. While F1 is ON (FB 17 01 23) the open
+ * line shows the hall camera; F1 OFF (FB 17 00 22) returns to the street
+ * panel. This mirrors holding the indoor monitor's F1 button. The MCU does
+ * not echo F1 frames.
+ *
+ * Channel 2 (FB 14 11 30) is NOT used: with channel 1 open the MCU answers
+ * HANG_UP_1 (FB 13 01 1F) and the call ends; when idle it is accepted but no
+ * camera is wired to channel 2 here (blue picture).
+ *
+ * The path is opt-in and narrow:
  *   - it only acts while the panel line is already open (call_active),
- *   - it never opens the line by itself,
- *   - it is time-limited (video_secondary_max_ms, at most 15 s),
- *   - it always reverts with START_CALL (FB 14 01 20) while the line is still
- *     open, or relies on the normal STOP_CALL when the line closes first, in
- *     which case the pending revert is cancelled and never sends START.
+ *   - it never opens, re-opens or closes the line itself,
+ *   - it is time-limited (video_secondary_max_ms, at most 15 s) and then
+ *     sends F1 OFF,
+ *   - whenever the line closes first (hang-up, STOP_CALL, SIP end) or the
+ *     daemon shuts down while it is active, F1 OFF is sent so the relay is
+ *     never left on.
  */
 static int secondary_camera_is_active(void) {
     int active;
@@ -1912,12 +1939,17 @@ static void secondary_camera_refuse(const char* reason, int still_active) {
 
     snprintf(state_reason, sizeof(state_reason), "refused:%s",
              reason ? reason : "unknown");
-    PJ_LOG(2,(THIS_FILE, "Secondary camera request refused reason=%s",
+    PJ_LOG(2,(THIS_FILE, "Hall camera (F1) request refused reason=%s",
               reason ? reason : "unknown"));
     mqtt_publish_secondary_camera(still_active, state_reason);
     prometheus_inc_secondary_camera_refused();
 }
 
+/*
+ * Called when the line closes (and on shutdown). May run with or without
+ * intercom_command_mutex held, so it does not take it; F1 OFF is a single
+ * idempotent frame and never touches the line state.
+ */
 static void secondary_camera_cancel(const char* reason) {
     int was_active;
 
@@ -1928,21 +1960,25 @@ static void secondary_camera_cancel(const char* reason) {
     pthread_mutex_unlock(&secondary_camera_mutex);
 
     if (was_active) {
+        if (intercom_send_command(INTERCOM_CMD_F1_OFF) != 0) {
+            PJ_LOG(1,(THIS_FILE,
+                      "Hall camera cancel FAILED to send F1 OFF reason=%s",
+                      reason ? reason : "unknown"));
+        }
         PJ_LOG(3,(THIS_FILE,
-                  "Secondary camera cancelled - line closed reason=%s",
+                  "Hall camera (F1) cancelled - line closed reason=%s",
                   reason ? reason : "unknown"));
         mqtt_publish_secondary_camera(0, "line_closed");
     }
 }
 
 /*
- * Returns 1 when START_CALL was sent to return to the main panel, 0 when the
- * revert was stale (cancelled/already done) or the line was no longer open,
- * -1 when the UART write failed.
+ * Returns 1 when F1 OFF was sent to return to the main panel, 0 when the
+ * revert was stale (cancelled/already done), -1 when the UART write failed.
+ * The main call is left untouched (no START_CALL/STOP_CALL).
  */
 static int secondary_camera_revert(unsigned int generation, const char* reason) {
-    int line_open = 0;
-    int rc = 0;
+    int rc;
 
     pthread_mutex_lock(&intercom_command_mutex);
     pthread_mutex_lock(&secondary_camera_mutex);
@@ -1951,32 +1987,27 @@ static int secondary_camera_revert(unsigned int generation, const char* reason) 
         pthread_mutex_unlock(&intercom_command_mutex);
         return 0;
     }
-    secondary_camera_active = 0;
+    /* New generation: the timer of this switch can no longer fire. */
     secondary_camera_generation++;
-    line_open = get_call_active_status();
-    if (line_open) {
-        mute_audio_input_for_ms(app_config.audio_line_mute_ms, "secondary-camera-revert");
-        rc = intercom_send_command(INTERCOM_CMD_START_CALL) == 0 ? 1 : -1;
+    rc = intercom_send_command(INTERCOM_CMD_F1_OFF) == 0 ? 1 : -1;
+    if (rc > 0) {
+        secondary_camera_active = 0;
     }
+    /* On failure stay active so the line-close/shutdown cancel retries F1 OFF. */
     pthread_mutex_unlock(&secondary_camera_mutex);
     pthread_mutex_unlock(&intercom_command_mutex);
 
     if (rc > 0) {
-        PJ_LOG(3,(THIS_FILE, "Secondary camera reverted to main panel reason=%s",
+        PJ_LOG(3,(THIS_FILE, "Hall camera (F1) OFF - back to main panel reason=%s",
                   reason ? reason : "unknown"));
         mqtt_publish_secondary_camera(0, "reverted");
         force_video_worker_idr("secondary-camera-revert");
-    } else if (rc < 0) {
-        PJ_LOG(1,(THIS_FILE,
-                  "Secondary camera revert FAILED to send START_CALL reason=%s; "
-                  "the line stays on PANEL2 until the call ends (STOP_CALL)",
-                  reason ? reason : "unknown"));
-        mqtt_publish_secondary_camera(0, "revert_failed");
     } else {
-        PJ_LOG(3,(THIS_FILE,
-                  "Secondary camera revert skipped - line already closed reason=%s",
+        PJ_LOG(1,(THIS_FILE,
+                  "Hall camera revert FAILED to send F1 OFF reason=%s; "
+                  "retrying when the line closes",
                   reason ? reason : "unknown"));
-        mqtt_publish_secondary_camera(0, "line_closed");
+        mqtt_publish_secondary_camera(1, "revert_failed");
     }
     return rc;
 }
@@ -2017,7 +2048,7 @@ static void* secondary_camera_revert_thread_func(void* arg) {
 }
 
 /*
- * Returns 1 when the PANEL2 frame was sent and a revert was scheduled,
+ * Returns 1 when F1 ON was sent and a revert was scheduled,
  * 0 when the request was refused, -1 on UART failure.
  */
 static int request_secondary_camera(int duration_ms, const char* source) {
@@ -2046,8 +2077,7 @@ static int request_secondary_camera(int duration_ms, const char* source) {
         secondary_camera_refuse("already_active", 1);
         return 0;
     }
-    mute_audio_input_for_ms(app_config.audio_line_mute_ms, "secondary-camera");
-    if (intercom_send_command(INTERCOM_CMD_START_CALL_PANEL2) != 0) {
+    if (intercom_send_command(INTERCOM_CMD_F1_ON) != 0) {
         pthread_mutex_unlock(&secondary_camera_mutex);
         pthread_mutex_unlock(&intercom_command_mutex);
         secondary_camera_refuse("uart_error", 0);
@@ -2059,10 +2089,11 @@ static int request_secondary_camera(int duration_ms, const char* source) {
     pthread_mutex_unlock(&intercom_command_mutex);
 
     PJ_LOG(3,(THIS_FILE,
-              "Secondary camera ON (PANEL2) for %d ms source=%s - UNVERIFIED command",
+              "Hall camera (F1) ON for %d ms source=%s",
               effective_ms, source ? source : "unknown"));
     mqtt_publish_secondary_camera(1, "active");
     prometheus_inc_secondary_camera_switch();
+    prometheus_inc_uart_f1();
     force_video_worker_idr("secondary-camera");
 
     request = calloc(1, sizeof(*request));
@@ -2077,7 +2108,7 @@ static int request_secondary_camera(int duration_ms, const char* source) {
         free(request);
     }
     /* Could not schedule the revert: restore the main panel immediately. */
-    PJ_LOG(2,(THIS_FILE, "Secondary camera revert scheduling failed - reverting now"));
+    PJ_LOG(2,(THIS_FILE, "Hall camera revert scheduling failed - F1 OFF now"));
     secondary_camera_revert(generation, "schedule-failed");
     return 1;
 }
@@ -2116,6 +2147,220 @@ static void mqtt_set_video_secondary_max_ms_callback(int max_ms, void* user_data
     app_config.video_secondary_max_ms = config_clamp_video_secondary_max_ms(max_ms);
     printf("MQTT video_secondary_max_ms set to %d\n", app_config.video_secondary_max_ms);
     mqtt_publish_video_secondary_max_ms(app_config.video_secondary_max_ms);
+}
+
+/*
+ * Street camera on demand ("monitor").
+ *
+ * camera/main/set opens the idle VDS line with START_CALL (FB 14 01 20), the
+ * same as pressing the indoor monitor's auto switch-on, and closes it with
+ * STOP_CALL (FB 14 00 1F) after monitor_max_seconds. The bus is shared with
+ * the rest of the building, so this is opt-in (monitor_enabled), refused while
+ * the line is in use, a ring is in progress or a SIP call exists, and released
+ * early by:
+ *   - a ring (ALARM_REPORT): STOP right away so the ring proceeds normally,
+ *   - any line close (UART hang-up, door-open clear, ...): nothing to send,
+ *   - an answered SIP call: hand-over, the call owns the line (no STOP),
+ *   - OFF on camera/main/set, disabling the feature, or daemon shutdown.
+ * A second ON/PRESS while active is refused (already_active); it does not
+ * extend the hold. The hall camera (F1) works while the monitor holds the line.
+ */
+static int monitor_is_active(void) {
+    int active;
+
+    pthread_mutex_lock(&monitor_mutex);
+    active = monitor_active;
+    pthread_mutex_unlock(&monitor_mutex);
+    return active;
+}
+
+/* Ends the current monitor hold (any generation when match_generation is 0).
+ * Returns 1 if this caller ended it; exactly one caller wins. */
+static int monitor_take(int match_generation, unsigned int generation) {
+    int taken = 0;
+
+    pthread_mutex_lock(&monitor_mutex);
+    if (monitor_active &&
+        (!match_generation || monitor_generation == generation)) {
+        monitor_active = 0;
+        monitor_generation++;
+        taken = 1;
+    }
+    pthread_mutex_unlock(&monitor_mutex);
+    return taken;
+}
+
+static void monitor_refuse(const char* reason, int still_active) {
+    char state_reason[64];
+
+    snprintf(state_reason, sizeof(state_reason), "refused:%s",
+             reason ? reason : "unknown");
+    PJ_LOG(2,(THIS_FILE, "Street camera request refused reason=%s",
+              reason ? reason : "unknown"));
+    mqtt_publish_main_camera(still_active, state_reason);
+    prometheus_inc_main_camera_refused();
+}
+
+/* The line was closed by someone else: just drop the hold. */
+static void monitor_line_closed(const char* reason) {
+    if (monitor_take(0, 0)) {
+        PJ_LOG(3,(THIS_FILE, "Street camera ended - line closed reason=%s",
+                  reason ? reason : "unknown"));
+        mqtt_publish_main_camera(0, "line_closed");
+    }
+}
+
+/* A SIP call took over the open line: cancel the timer, never STOP. */
+static void monitor_handover(const char* reason) {
+    if (monitor_take(0, 0)) {
+        PJ_LOG(3,(THIS_FILE, "Street camera handed the line over reason=%s",
+                  reason ? reason : "unknown"));
+        mqtt_publish_main_camera(0, "handover");
+    }
+}
+
+static void monitor_release_line(const char* reason) {
+    if (sip_calling_is_call_active()) {
+        return;   /* a SIP call owns the line now */
+    }
+    close_intercom_call(reason);
+}
+
+/* Ends an active hold and releases the bus. Returns 1 if it was active. */
+static int monitor_stop(const char* reason, const char* state_reason) {
+    if (!monitor_take(0, 0)) {
+        return 0;
+    }
+    PJ_LOG(3,(THIS_FILE, "Street camera stop - releasing the line reason=%s",
+              reason ? reason : "unknown"));
+    monitor_release_line(reason);
+    mqtt_publish_main_camera(0, state_reason);
+    return 1;
+}
+
+typedef struct {
+    unsigned int generation;
+    int duration_ms;
+} monitor_timer_request_t;
+
+static void* monitor_timer_thread_func(void* arg) {
+    monitor_timer_request_t request = *(monitor_timer_request_t*)arg;
+    int waited_ms = 0;
+    int current;
+
+    free(arg);
+    while (waited_ms < request.duration_ms) {
+        int step = request.duration_ms - waited_ms;
+        if (step > SECONDARY_CAMERA_REVERT_POLL_MS) {
+            step = SECONDARY_CAMERA_REVERT_POLL_MS;
+        }
+        usleep((unsigned int)step * 1000U);
+        waited_ms += step;
+
+        pthread_mutex_lock(&monitor_mutex);
+        current = monitor_active && monitor_generation == request.generation;
+        pthread_mutex_unlock(&monitor_mutex);
+        if (!current) {
+            return NULL; /* ended early: nothing to send */
+        }
+    }
+
+    if (!ensure_pj_thread_registered("monitor")) {
+        return NULL;
+    }
+    if (monitor_take(1, request.generation)) {
+        PJ_LOG(3,(THIS_FILE, "Street camera hold expired after %d ms",
+                  request.duration_ms));
+        monitor_release_line("monitor-timeout");
+        mqtt_publish_main_camera(0, "timeout");
+    }
+    return NULL;
+}
+
+/*
+ * show=1: open the idle line for monitor_max_seconds. show=0: stop early.
+ * Returns 1 on success, 0 when refused (or nothing to stop), -1 on UART error.
+ */
+static int request_main_camera(int show, const char* source) {
+    monitor_timer_request_t* request;
+    pthread_t thread;
+    unsigned int generation;
+    int rc;
+
+    if (!show) {
+        if (monitor_stop("monitor-off", "stopped")) {
+            return 1;
+        }
+        mqtt_publish_main_camera(0, "idle");   /* resync a mirrored switch */
+        return 0;
+    }
+    if (!app_config.monitor_enabled) {
+        monitor_refuse("disabled", 0);
+        return 0;
+    }
+    if (monitor_is_active()) {
+        monitor_refuse("already_active", 1);
+        return 0;
+    }
+    if (get_call_active_status() || get_ring_in_progress() ||
+        sip_calling_is_call_active()) {
+        monitor_refuse("busy", 0);
+        return 0;
+    }
+
+    /* Claim first so a hang-up or ring during the open is seen as ours. */
+    pthread_mutex_lock(&monitor_mutex);
+    monitor_active = 1;
+    generation = ++monitor_generation;
+    pthread_mutex_unlock(&monitor_mutex);
+
+    rc = ensure_intercom_call_open("monitor");
+    if (rc <= 0) {
+        if (monitor_take(1, generation)) {
+            monitor_refuse(rc < 0 ? "uart_error" : "busy", 0);
+        }
+        return rc < 0 ? -1 : 0;
+    }
+
+    pthread_mutex_lock(&monitor_mutex);
+    rc = monitor_active && monitor_generation == generation;
+    pthread_mutex_unlock(&monitor_mutex);
+    if (!rc) {
+        /* Ended while START_CALL was going out (e.g. a ring): do not keep a
+         * line nobody owns. */
+        monitor_release_line("monitor-cancelled");
+        return 0;
+    }
+
+    PJ_LOG(3,(THIS_FILE, "Street camera ON for %d s source=%s",
+              app_config.monitor_max_seconds, source ? source : "unknown"));
+    mqtt_publish_main_camera(1, "active");
+    prometheus_inc_main_camera_request();
+    force_video_worker_idr("main-camera");
+
+    request = calloc(1, sizeof(*request));
+    if (request) {
+        request->generation = generation;
+        request->duration_ms =
+            config_clamp_monitor_max_seconds(app_config.monitor_max_seconds) * 1000;
+        if (pthread_create(&thread, NULL, monitor_timer_thread_func, request) == 0) {
+            pthread_detach(thread);
+            return 1;
+        }
+        free(request);
+    }
+    PJ_LOG(2,(THIS_FILE, "Street camera timer scheduling failed - releasing now"));
+    monitor_stop("monitor-schedule-failed", "timeout");
+    return 1;
+}
+
+static void mqtt_request_main_camera_callback(int show, void* user_data) {
+    (void)user_data;
+
+    if (!ensure_pj_thread_registered("mqtt_callback")) {
+        return;
+    }
+    request_main_camera(show, "mqtt");
 }
 
 /*
@@ -2291,7 +2536,11 @@ static void mqtt_trigger_f1_callback(void* user_data) {
     if (intercom_send_command(INTERCOM_CMD_F1_ON) == 0) {
         prometheus_inc_uart_f1();
         usleep(500000);
-        intercom_send_command(INTERCOM_CMD_F1_OFF);
+        /* While the hall camera holds F1 on, leave it on: its own revert
+         * (timer, line close or shutdown) sends F1 OFF. */
+        if (!secondary_camera_is_active()) {
+            intercom_send_command(INTERCOM_CMD_F1_OFF);
+        }
     } else {
         printf("Failed to trigger F1 function\n");
     }
@@ -2984,6 +3233,17 @@ static void mqtt_set_int_setting_callback(const char* key, int value, void* user
     } else if (strcmp(key, "audio_silence_reboot_enabled") == 0) {
         applied = value ? 1 : 0;
         app_config.audio_silence_reboot_enabled = applied;
+    } else if (strcmp(key, "monitor_enabled") == 0) {
+        applied = value ? 1 : 0;
+        app_config.monitor_enabled = applied;
+        if (!applied) {
+            /* Disabled while holding the line: release the bus now. */
+            monitor_stop("monitor-disabled", "disabled");
+        }
+    } else if (strcmp(key, "monitor_max_seconds") == 0) {
+        /* Applies to the next request; an active hold keeps its deadline. */
+        applied = config_clamp_monitor_max_seconds(value);
+        app_config.monitor_max_seconds = applied;
     } else {
         printf("MQTT setting %s ignored: unknown key\n", key);
         return;
@@ -3390,6 +3650,8 @@ static void handle_uart_frame(const unsigned char frame[4]) {
     case UART_CODE_ALARM_REPORT:
         prometheus_inc_uart_alarm_report();
         report_alarm_event(1);
+        /* Release a bus held for the street camera so the ring proceeds. */
+        monitor_stop("monitor-ring", "ring");
         handle_ding_trigger("physical_panel");
         break;
     case UART_CODE_HANG_UP_0:
@@ -3494,9 +3756,9 @@ static void handle_uart_frame(const unsigned char frame[4]) {
         }
         break;
     case UART_CODE_START_CALL_PANEL2:
-        /* Observation only: never changes the line state. */
-        PJ_LOG(3,(THIS_FILE, "Intercom reported PANEL2 channel (secondary_active=%d)",
-                  secondary_camera_is_active()));
+        /* Observation only: never changes the line state. The daemon never
+         * sends channel 2; the hall camera uses F1. */
+        PJ_LOG(3,(THIS_FILE, "Intercom reported channel 2 (FB 14 11 30) frame"));
         break;
     case UART_CODE_CMD_DOWN_LONG_1:
         wifi_button_long_started_ms = now_ms();
@@ -4416,6 +4678,7 @@ int main(int argc, char *argv[]) {
     mqtt_callbacks.set_developer_simulated_ding_opens_panel =
         mqtt_set_developer_simulated_ding_opens_panel_callback;
     mqtt_callbacks.request_secondary_camera = mqtt_request_secondary_camera_callback;
+    mqtt_callbacks.request_main_camera = mqtt_request_main_camera_callback;
     mqtt_callbacks.set_video_secondary_enabled = mqtt_set_video_secondary_enabled_callback;
     mqtt_callbacks.set_video_secondary_max_ms = mqtt_set_video_secondary_max_ms_callback;
     mqtt_callbacks.set_vds_address = mqtt_set_vds_address_callback;
@@ -4648,6 +4911,9 @@ int main(int argc, char *argv[]) {
 
     // Cleanup
     hardware_watchdog_stop(1);
+    /* Release a street-camera hold and never leave F1 on across a restart. */
+    monitor_stop("shutdown", "shutdown");
+    secondary_camera_cancel("shutdown");
     stop_video_session();
     stop_audio_engine("shutdown");
     stop_rtsp_service();

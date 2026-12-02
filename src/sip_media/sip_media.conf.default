@@ -46,13 +46,17 @@ rtsp_enabled=0
 rtsp_port=8554
 rtsp_auth_user=
 rtsp_auth_pass=
-# Secondary (hall) camera on intercom channel 2 (FB 14 11 30). EXPERIMENTAL and
-# untested on hardware. Only acts while the panel line is already open, then
-# reverts to the main panel (FB 14 01 20) after video_secondary_max_ms
-# (clamped 1000-15000). Keep 0 unless you are running the validation test in
-# docs/sip_media.md.
+# Secondary (hall) camera via the F1 auxiliary output (installation-specific:
+# only where a hall camera video switcher is wired to F1). Only acts while the
+# panel line is already open: F1 ON (FB 17 01 23), then F1 OFF (FB 17 00 22)
+# after video_secondary_max_ms (clamped 1000-15000). See docs/sip_media.md.
 video_secondary_enabled=0
 video_secondary_max_ms=5000
+# Street camera on demand: camera/main/set opens the idle line (START_CALL) and
+# closes it after monitor_max_seconds (clamped 5-60). The bus is shared: while
+# held, other monitors in the building cannot use it. A ring releases it.
+monitor_enabled=0
+monitor_max_seconds=20
 
 # Open the VDS bus line (Fermax auto switch-on, START_CALL) while RTSP clients
 # are connected. OFF by default: while the line is held the street panel gets

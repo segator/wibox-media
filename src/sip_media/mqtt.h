@@ -31,6 +31,8 @@ typedef struct {
     void (*request_secondary_camera)(int duration_ms, void* user_data);
     void (*set_video_secondary_enabled)(int enabled, void* user_data);
     void (*set_video_secondary_max_ms)(int max_ms, void* user_data);
+    /* Street camera on demand: show=1 opens the idle line, 0 stops early. */
+    void (*request_main_camera)(int show, void* user_data);
     /* VDS address (MCU): write needs the arm switch; see docs/vds-bus.md. */
     void (*set_vds_address)(int address, void* user_data);
     void (*set_vds_write_armed)(int armed, void* user_data);
@@ -74,6 +76,7 @@ void mqtt_publish_sip_incoming_block_after_hangup_ms(int value_ms);
 void mqtt_publish_hangup_on_door_unlock_delay_ms(int value_ms);
 void mqtt_publish_developer_simulated_ding_opens_panel(int enabled);
 void mqtt_publish_secondary_camera(int active, const char* reason);
+void mqtt_publish_main_camera(int active, const char* reason);
 void mqtt_publish_video_secondary_enabled(int enabled);
 void mqtt_publish_video_secondary_max_ms(int max_ms);
 void mqtt_publish_media_state(const char* state);

@@ -65,6 +65,8 @@ static int test_defaults_and_missing_file(void)
     CHECK_INT(config, ring_snapshot_delay_ms, 2000);
     CHECK_INT(config, video_secondary_enabled, 0);
     CHECK_INT(config, video_secondary_max_ms, 5000);
+    CHECK_INT(config, monitor_enabled, 0);
+    CHECK_INT(config, monitor_max_seconds, 20);
     CHECK_INT(config, rtsp_enabled, 0);
     CHECK_INT(config, rtsp_intercom_line_enabled, 0);
     CHECK_INT(config, rtsp_intercom_line_max_seconds, 180);
@@ -113,6 +115,8 @@ static int test_all_supported_keys(void)
         "video_h264_profile_level_id=4d401e\n"
         "video_secondary_enabled=1\n"
         "video_secondary_max_ms=7000\n"
+        "monitor_enabled=1\n"
+        "monitor_max_seconds=45\n"
         "ring_snapshot_delay_ms=1250\n"
         "video_recording_enabled=1\n"
         "video_recording_path=/tmp/test-recording.h264\n"
@@ -190,6 +194,8 @@ static int test_all_supported_keys(void)
     CHECK_STR(config, video_h264_profile_level_id, "4d401e");
     CHECK_INT(config, video_secondary_enabled, 1);
     CHECK_INT(config, video_secondary_max_ms, 7000);
+    CHECK_INT(config, monitor_enabled, 1);
+    CHECK_INT(config, monitor_max_seconds, 45);
     CHECK_INT(config, ring_snapshot_delay_ms, 1250);
     CHECK_INT(config, video_recording_enabled, 1);
     CHECK_STR(config, video_recording_path, "/tmp/test-recording.h264");
@@ -264,6 +270,11 @@ static int test_video_secondary_clamp(void)
     CHECK(config_clamp_video_secondary_max_ms(1000) == 1000);
     CHECK(config_clamp_video_secondary_max_ms(15000) == 15000);
     CHECK(config_clamp_video_secondary_max_ms(15001) == 15000);
+    CHECK(config_clamp_monitor_max_seconds(0) == 5);
+    CHECK(config_clamp_monitor_max_seconds(5) == 5);
+    CHECK(config_clamp_monitor_max_seconds(20) == 20);
+    CHECK(config_clamp_monitor_max_seconds(60) == 60);
+    CHECK(config_clamp_monitor_max_seconds(61) == 60);
 
     CHECK(write_config(low_path,
                        "video_secondary_enabled=7\nvideo_secondary_max_ms=10\n") == 0);

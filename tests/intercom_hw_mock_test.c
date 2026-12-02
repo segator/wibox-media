@@ -112,8 +112,7 @@ int main(void)
         {INTERCOM_CMD_ENABLE_PUSH_STATE,  {0xFB, 0x19, 0x01, 0x25}, "enable_push_state",  "ENABLE_PUSH_STATE"},
         {INTERCOM_CMD_DISABLE_PUSH_STATE, {0xFB, 0x19, 0x00, 0x24}, "disable_push_state", "DISABLE_PUSH_STATE"},
         {INTERCOM_CMD_F1_ON,              {0xFB, 0x17, 0x01, 0x23}, "f1_on",              "F1_ON"},
-        {INTERCOM_CMD_F1_OFF,             {0xFB, 0x17, 0x00, 0x22}, "f1_off",             "F1_OFF"},
-        {INTERCOM_CMD_START_CALL_PANEL2,  {0xFB, 0x14, 0x11, 0x30}, "start_call_panel2",  "START_CALL_PANEL2"}
+        {INTERCOM_CMD_F1_OFF,             {0xFB, 0x17, 0x00, 0x22}, "f1_off",             "F1_OFF"}
     };
     size_t i;
 

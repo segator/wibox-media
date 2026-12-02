@@ -438,7 +438,8 @@ Important commands:
 START_CALL   FB 14 01 20
 STOP_CALL    FB 14 00 1F
 OPEN_DOOR    FB 12 01 1E
-START_CALL_PANEL2  FB 14 11 30  (opt-in secondary camera only, unverified)
+F1_ON        FB 17 01 23  (F1 button pulse; hall camera switcher while on)
+F1_OFF       FB 17 00 22
 ```
 
 Important incoming frames:
@@ -514,39 +515,55 @@ clear it, then write the new address.
 When address programming (PB2) switches call forwarding off, the daemon turns
 it back on when programming mode ends.
 
-## Secondary (Hall) Camera — Experimental
+## Secondary (Hall) Camera via F1 — Experimental
 
-> **Untested on hardware.** This feature is off by default
-> (`video_secondary_enabled=0`). Enable it only to run the one-time validation
-> test below, and disable it again if that test fails. Both settings can be
-> changed from Home Assistant (no config file editing needed).
+> **Installation-specific.** This feature is off by default
+> (`video_secondary_enabled=0`). Enable it only if your hall camera is wired
+> to the F1 auxiliary output (see below). Both settings can be changed from
+> Home Assistant (no config file editing needed).
 
 Some Fermax installations have a second camera (for example a hall camera) on
-the same video pair as the entrance panel. Stock Sofia firmware supports two
-intercom channels: channel 1 is opened with `START_CALL` (`FB 14 01 20`) and
-channel 2 ("PANEL2") with `FB 14 11 30`. Both are closed with `FB 14 00 1F`.
-The WiBox has a single video input, so the second camera can only be shown by
-switching the source on the building line; the RTSP/SIP video stream stays the
-same and simply shows the other camera.
+the same video pair as the entrance panel. The WiBox has a single video input,
+so the second camera can only be shown by switching the source on the building
+line; the RTSP/SIP video stream stays the same and simply shows the other
+camera.
 
-The exact effect of `FB 14 11 30` while channel 1 is already open is **not
-verified**. It may switch the video source of the open line, or it may start a
-new channel-2 call. The daemon is therefore deliberately conservative:
+Hardware findings on the reference installation:
+
+- The hall camera is a video switcher driven by the **F1** auxiliary output.
+  While F1 is on (`FB 17 01 23`) the open line shows the hall camera; F1 off
+  (`FB 17 00 22`) returns to the street panel. This is the same as holding the
+  indoor monitor's F1 button. The MCU does not echo F1 frames.
+- Channel 2 ("PANEL2", `FB 14 11 30`) is **not** the hall camera: while
+  channel 1 is open the MCU answers `FB 13 01 1F` (HANG_UP_1) and the call
+  ends; when idle it is accepted but shows a blue picture (nothing on
+  channel 2). The daemon never sends it.
+
+Behaviour:
 
 - It only acts while the panel line is **already open** (`call_active`: an
-  established SIP call, the MQTT open-door context, a manual snapshot context
-  or a developer simulation). It never opens the line by itself. Requests made
-  while the line is idle or only ringing are refused.
-- The switch is time-limited: `video_secondary_max_ms` (default `5000`, clamped
-  to `1000..15000`). An MQTT payload in milliseconds can shorten it but never
-  exceed it.
-- After the duration the daemon sends `START_CALL` (`FB 14 01 20`) to return to
-  the main panel. If the line closes first (SIP hang-up, UART hang-up, handset
-  answered), the normal `STOP_CALL` ends both channels and the pending revert is
-  cancelled, so no `START_CALL` is ever sent after a `STOP_CALL`.
+  established SIP call, the MQTT open-door context, a manual snapshot context,
+  a street camera on demand hold or a developer simulation). It never opens,
+  re-opens or closes the line.
+  Requests made while the line is idle or only ringing are refused.
+- On request the daemon sends F1 ON. After `video_secondary_max_ms` (default
+  `5000`, clamped to `1000..15000`; an MQTT payload in milliseconds can shorten
+  it but never exceed it) it sends F1 OFF. No `START_CALL`/`STOP_CALL` is sent:
+  the main call stays as it is.
+- If the line closes first (SIP hang-up, UART hang-up, `STOP_CALL`, handset
+  answered) or the daemon shuts down, F1 OFF is sent and the pending revert is
+  cancelled, so the relay is never left on.
+  If the timed F1 OFF write fails, `camera/secondary` stays `ON` with reason
+  `revert_failed` and F1 OFF is retried when the line closes.
 - Only one switch can be active at a time; repeated requests are refused.
 - The video worker is asked for an immediate IDR frame on both switches so RTSP
   and SIP viewers update quickly.
+- Interaction with the `F1 Function` button (`f1/trigger/set`): the button
+  sends a 500 ms F1 ON/OFF pulse and never latches F1 on. If the hall camera is
+  active, the button's ON is harmless (F1 is already on) and its OFF is skipped,
+  so the hall camera keeps its full duration and its own revert sends the final
+  F1 OFF. Pressing `Show Hall Camera` during a button pulse just sends F1 ON
+  again (idempotent); the pulse then leaves F1 on for the hall camera.
 - No channel-2 door unlock is implemented or exposed.
 
 Configuration (file defaults; Home Assistant overrides them at runtime):
@@ -585,24 +602,73 @@ Scrypted plugin hangs up N s after unlock, with `hangup_on_door_unlock=0` on the
 WiBox), have an automation publish `camera/secondary/set = PRESS` about 5 s
 after `door/unlocked`, and let the call end normally afterwards.
 
-### One-time validation test
-
-Run this once, at a quiet time when nobody is using the building intercom.
+### Validation test
 
 1. Turn on `Hall Camera Enabled (experimental)` in Home Assistant.
 2. Start an established call with video (for example a SIP call to the WiBox)
    and watch the RTSP stream.
 3. Publish `camera/secondary/set = PRESS` **once**.
 4. Check that the RTSP image changes to the hall camera for at most 5 s and
-   then returns to the entrance panel, and that `camera/secondary` goes
-   `ON` → `OFF` with reason `reverted`. Watch `uart/event` for any unexpected
-   frames (for example a hang-up).
+   then returns to the entrance panel without the call dropping, and that
+   `camera/secondary` goes `ON` → `OFF` with reason `reverted`.
 5. End the call normally.
 
-If the image does not change, the call drops, the line behaves oddly (for
-example a monitor in the building rings or shows a call), or the reason is
-anything other than `reverted`, turn `Hall Camera Enabled (experimental)` off
-and do not repeat the test.
+If the image does not change, your installation does not use F1 for the hall
+camera (F1 may drive a lift, light or auxiliary door instead): turn
+`Hall Camera Enabled (experimental)` off.
+
+## Street Camera On Demand
+
+Off by default (`monitor_enabled=0`). Opens the idle VDS line so the street
+panel image reaches RTSP/HomeKit without a ring, like pressing the indoor
+monitor's auto switch-on button, for a bounded time.
+
+- `camera/main/set` = `ON` or `PRESS` sends `START_CALL` (`FB 14 01 20`); the
+  line is marked active exactly as for any other line owner. After
+  `monitor_max_seconds` (default `20`, clamped `5..60`) the daemon sends
+  `STOP_CALL` (`FB 14 00 1F`). `OFF` stops early.
+- Refused (logged, `wibox_main_camera_refusals_total`) when disabled
+  (`refused:disabled`), when the line is already open, a ring is in progress or
+  a SIP call exists (`refused:busy`), when a hold is already active
+  (`refused:already_active`; a second press does not extend it) or on a UART
+  error (`refused:uart_error`).
+- Ends early:
+  - a ring (`ALARM_REPORT`): `STOP_CALL` at once, then the ring is handled as
+    usual (snapshot, SIP call), reason `ring`;
+  - the line closed by anyone else (UART hang-up `FB 13 xx`, door-open clear,
+    ...): no command, reason `line_closed`;
+  - a SIP call established on the held line: the call takes the line over, no
+    `STOP_CALL`, reason `handover`; the line closes when the call ends;
+  - `OFF`, the feature turned off, or daemon shutdown: `STOP_CALL`.
+- The hall camera (F1) works while the street camera holds the line.
+
+**Shared-bus trade-off.** The VDS bus is shared with the whole building. While
+the line is held, other indoor monitors cannot use it and a visitor pressing
+the panel may get a busy tone instead of a ring (see
+[Coexistence](coexistence.md)). If the MCU does report the ring, the line is
+released immediately. Keep the duration short and do not automate frequent
+holds.
+
+```ini
+monitor_enabled=0       # Street Camera On Demand Enabled (HA switch, config)
+monitor_max_seconds=20  # Street Camera On Demand Duration (HA number, 5..60 s)
+```
+
+MQTT:
+
+```text
+wibox/<hostname>/camera/main/set          = ON | PRESS | OFF   (command, never retained)
+wibox/<hostname>/camera/main/state        = ON | OFF           (retained)
+wibox/<hostname>/camera/main/reason       = active | timeout | stopped | ring | line_closed |
+                                            handover | disabled | shutdown | idle | refused:<reason>
+wibox/<hostname>/camera/main/enabled/set  = ON | OFF           (retained setting)
+wibox/<hostname>/camera/main/max_seconds/set = 5..60           (retained setting)
+```
+
+Home Assistant discovery adds the `Show Street Camera` button (always shown;
+refused while disabled) and the two settings as configuration entities. A
+HomeKit switch can mirror `camera/main/state`; see
+[HomeKit Via Scrypted](homekit_scrypted.md#10-street-camera-on-demand).
 
 ## Home Assistant / MQTT
 
@@ -792,9 +858,12 @@ Video resolution is not exposed over MQTT because only D1 `688x576` is currently
 validated. If more modes are added, they should be exposed as a closed MQTT
 select, never as a free-form text or number input.
 
-`f1/trigger/set` sends a short F1 auxiliary-function pulse. On Fermax systems
-this is not the main door opener; it is intended for installations wired with an
-additional F1 relay, for example an auxiliary door, lights or lift control.
+`f1/trigger/set` sends a short F1 auxiliary-function pulse (ON, 500 ms, OFF).
+On Fermax systems this is not the main door opener; it is intended for
+installations wired with an additional F1 relay, for example an auxiliary door,
+lights, lift control or (as in the reference installation) a hall camera video
+switcher. It never latches F1 on; while the hall camera is active the pulse
+leaves F1 on (see the hall camera section).
 
 `developer/simulate_ding/set` writes the configured `ding_message` to
 `/tmp/pipe_sip`, equivalent to `echo DING > /tmp/pipe_sip`. By default the
@@ -861,6 +930,8 @@ wibox_uart_push_state_total
 wibox_uart_f1_total
 wibox_secondary_camera_switches_total
 wibox_secondary_camera_refusals_total
+wibox_main_camera_requests_total
+wibox_main_camera_refusals_total
 ```
 
 Some Prometheus gauges expose lower-level runtime state for monitoring even
