@@ -1148,8 +1148,8 @@ static void test_audio_rx_source_filter(void) {
 }
 
 static void test_vds_address_write_guard(void) {
-    unsigned char addr_250[4] = {0xFB, 0x18, 0xFA, 0x0D};
-    unsigned char addr_2[4] = {0xFB, 0x18, 0x02, 0x1D};
+    unsigned char addr_250[4] = {0xFB, 0x18, 0xFA, 0x2D};
+    unsigned char addr_2[4] = {0xFB, 0x18, 0x02, 0x25};
     unsigned char reset[4] = {0xFB, 0x20, 0x00, 0x2B};
     int reboots;
 
