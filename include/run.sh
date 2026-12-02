@@ -88,13 +88,15 @@ mkdir -p ${CRONTABS}
 /usr/bin/reboot_schedule.sh /mnt/mtd/reboot_schedule >> ${CRONTABS}/root
 cat << EOF >> ${CRONTABS}/root
 */10 * * * * /usr/bin/heartbeat.sh
-0 * * * * ntpd -q -p pool.ntp.org
+0 * * * * /sbin/ntpd -q -p pool.ntp.org
 * * * * * dmesg -c | grep -v RTL871X >> /var/messages
 EOF
 if [ -f "/mnt/mtd/crontab" ]; then
   cat /mnt/mtd/crontab >> ${CRONTABS}/root
 fi
 crond -b
+# Sync the clock once after boot (Wi-Fi needs a moment); cron PATH lacks /sbin, hence the full path.
+( sleep 60; /sbin/ntpd -q -p pool.ntp.org ) >/dev/null 2>&1 &
 
 # get settings from uboot
 RUN_SOFIA=$(strings /dev/mtdblock1 | grep -E "^sofia=" | cut -d '=' -f2)
