@@ -39,6 +39,12 @@ typedef struct {
     char rtsp_auth_pass[64];
     int rtsp_intercom_line_enabled;
     int rtsp_intercom_line_max_seconds;
+    // ONVIF audio backchannel (trackID=2). Never opens the building line.
+    int rtsp_backchannel_enabled;
+    int rtsp_backchannel_requires_line;
+    // Audio capture silence detection (health).
+    int audio_silence_recovery_enabled;
+    int audio_silence_reboot_enabled;
 
     // Pipe Configuration
     char sip_listen_pipe[256];

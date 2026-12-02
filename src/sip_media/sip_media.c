@@ -96,6 +96,8 @@ static int video_bridge_has_sip_rtp = 0;
 static int video_bridge_control_fd = -1;
 static pj_bool_t call_active = PJ_FALSE; // Is there an active audio session?
 static pj_mutex_t *call_active_mutex; // Mutex to protect call_active
+static pthread_mutex_t intercom_line_mirror_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int intercom_line_open_mirror = 0;
 static struct sockaddr_in remote_rtp_addr; // Where to send audio packets
 static int current_dtmf_payload_type = RTP_PAYLOAD_DTMF;
 static pthread_mutex_t snapshot_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -123,6 +125,22 @@ static unsigned long long rtsp_line_opened_at_ms = 0;
 static unsigned long long rtsp_line_retry_after_ms = 0;
 static int rtsp_line_open_failures = 0;
 static int rtsp_line_capped = 0;
+
+/*
+ * Audio input liveness (cmos486/wibox-media eaab9c3). The capture has been
+ * seen reporting success while delivering digital silence (every byte the
+ * A-law zero 0xD5) after an abrupt daemon kill or board reset. Track the peak
+ * distance from that level and treat a flat capture as a fault.
+ */
+#define AUDIO_SILENCE_PEAK_MIN 4
+#define AUDIO_SILENCE_FAULT_MS 20000ULL
+#define AUDIO_SILENCE_REBOOT_AFTER 3
+#define AUDIO_HEALTH_CHECK_MS 5000ULL
+static pthread_mutex_t audio_health_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int audio_input_peak = 0;
+static unsigned long long audio_silent_since_ms = 0;
+static int audio_silence_faults = 0;
+static int audio_health_ok = 1;
 
 /* VDS address write guard (see mqtt_set_vds_address_callback). */
 #define VDS_ADDRESS_UNPROGRAMMED 250
@@ -422,6 +440,9 @@ static void mqtt_set_sip_incoming_requires_ring_ms_callback(int value, void* use
 static void mqtt_set_sip_incoming_block_after_hangup_ms_callback(int value, void* user_data);
 static void mqtt_set_hangup_on_door_unlock_delay_ms_callback(int value, void* user_data);
 static void mqtt_set_developer_simulated_ding_opens_panel_callback(int enabled, void* user_data);
+static void mqtt_set_int_setting_callback(const char* key, int value, void* user_data);
+static int backchannel_playback_allowed(void* user_data);
+static void audio_health_check(unsigned long long now);
 static void warn_if_sip_acl_blocks_all(const char* context);
 static void note_panel_ring(void);
 static void consume_ring(const char* reason);
@@ -465,6 +486,39 @@ static void set_call_active_status(pj_bool_t active) {
     pj_mutex_lock(call_active_mutex);
     call_active = active;
     pj_mutex_unlock(call_active_mutex);
+    /* Plain-pthread mirror for threads that are not registered with PJLIB
+     * (the RTSP backchannel playout thread). */
+    pthread_mutex_lock(&intercom_line_mirror_mutex);
+    intercom_line_open_mirror = active ? 1 : 0;
+    pthread_mutex_unlock(&intercom_line_mirror_mutex);
+}
+
+static int intercom_line_is_open(void) {
+    int open;
+
+    pthread_mutex_lock(&intercom_line_mirror_mutex);
+    open = intercom_line_open_mirror;
+    pthread_mutex_unlock(&intercom_line_mirror_mutex);
+    return open;
+}
+
+/*
+ * Whether audio a client sends on the RTSP backchannel may reach the speaker.
+ * Called from the RTSP playout thread for every frame. It only reads state:
+ * the backchannel never opens the building line, so with
+ * rtsp_backchannel_requires_line=1 it is audible only during a call (which
+ * already passed the SIP ring guard / ACL) or the opt-in RTSP line hold.
+ * A SIP call's media owns the AO; mixing two writers would garble both.
+ */
+static int backchannel_playback_allowed(void* user_data) {
+    (void)user_data;
+    if (get_audio_sip_rtp_active()) {
+        return 0;
+    }
+    if (!app_config.rtsp_backchannel_requires_line) {
+        return 1;
+    }
+    return intercom_line_is_open();
 }
 
 static void set_audio_engine_running(int running) {
@@ -1437,6 +1491,8 @@ static int start_rtsp_service(void) {
         printf("Warning: Failed to start RTSP stream\n");
         return -1;
     }
+    rtsp_stream_set_backchannel_enabled(app_config.rtsp_backchannel_enabled);
+    rtsp_stream_set_backchannel_gate(backchannel_playback_allowed, NULL);
     rtsp_stream_set_client_callback(on_rtsp_client_count_change, NULL);
     return 0;
 }
@@ -2893,6 +2949,49 @@ static void mqtt_set_developer_simulated_ding_opens_panel_callback(int enabled, 
         app_config.developer_simulated_ding_opens_panel);
 }
 
+/*
+ * Settings imported from cmos486/wibox-media, driven by the table in mqtt.c.
+ * Each value is validated, applied at runtime and echoed back to Home
+ * Assistant, which keeps it as a retained command (re-applied on connect).
+ */
+static void mqtt_set_int_setting_callback(const char* key, int value, void* user_data) {
+    int applied;
+    (void)user_data;
+
+    if (!key) {
+        return;
+    }
+    if (strcmp(key, "rtsp_intercom_line_enabled") == 0) {
+        applied = value ? 1 : 0;
+        app_config.rtsp_intercom_line_enabled = applied;
+        if (!applied && ensure_pj_thread_registered("mqtt_callback")) {
+            /* Release a line this module holds for viewers, right away. */
+            rtsp_intercom_line_sync(0, "rtsp-line-disabled");
+        }
+    } else if (strcmp(key, "rtsp_intercom_line_max_seconds") == 0) {
+        applied = value < 0 ? 0 : (value > 3600 ? 3600 : value);
+        app_config.rtsp_intercom_line_max_seconds = applied;
+    } else if (strcmp(key, "rtsp_backchannel_enabled") == 0) {
+        applied = value ? 1 : 0;
+        app_config.rtsp_backchannel_enabled = applied;
+        rtsp_stream_set_backchannel_enabled(applied);
+    } else if (strcmp(key, "rtsp_backchannel_requires_line") == 0) {
+        applied = value ? 1 : 0;
+        app_config.rtsp_backchannel_requires_line = applied;
+    } else if (strcmp(key, "audio_silence_recovery_enabled") == 0) {
+        applied = value ? 1 : 0;
+        app_config.audio_silence_recovery_enabled = applied;
+    } else if (strcmp(key, "audio_silence_reboot_enabled") == 0) {
+        applied = value ? 1 : 0;
+        app_config.audio_silence_reboot_enabled = applied;
+    } else {
+        printf("MQTT setting %s ignored: unknown key\n", key);
+        return;
+    }
+    printf("MQTT %s set to %d\n", key, applied);
+    mqtt_publish_int_setting(key, applied);
+}
+
 static void mqtt_set_rtsp_enabled_callback(int enabled, void* user_data) {
     (void)user_data;
 
@@ -3677,6 +3776,22 @@ static void* audio_input_handler(void* arg) {
 
         if (audio_input_is_muted()) {
             memset(audio_buffer, 0xD5, (size_t)bytes_read);
+        } else if (bytes_read > 0) {
+            /* Cheap liveness measure, no decoding: distance from A-law zero. */
+            int peak = 0;
+            ssize_t i;
+
+            for (i = 0; i < bytes_read; i++) {
+                int d = (int)audio_buffer[i] ^ 0xD5;
+                if (d > peak) {
+                    peak = d;
+                }
+            }
+            pthread_mutex_lock(&audio_health_mutex);
+            if (peak > audio_input_peak) {
+                audio_input_peak = peak;
+            }
+            pthread_mutex_unlock(&audio_health_mutex);
         }
 
         // Always send RTP packet (either real audio or error pattern)
@@ -4141,6 +4256,76 @@ static pj_bool_t on_rx_request(pjsip_rx_data *rdata) {
     return PJ_TRUE;
 }
 
+static void audio_health_set(int ok, const char* detail) {
+    if (ok != audio_health_ok || !ok) {
+        mqtt_publish_health(ok, detail);
+    }
+    audio_health_ok = ok;
+}
+
+/*
+ * Called from the main loop every AUDIO_HEALTH_CHECK_MS. Only meaningful
+ * while the engine runs for RTSP listeners. A capture flat for
+ * AUDIO_SILENCE_FAULT_MS is reported; with recovery enabled the engine is
+ * restarted once per fault episode. Rebooting is opt-in and never happens
+ * during a SIP call or while the intercom line is open.
+ */
+static void audio_health_check(unsigned long long now) {
+    int peak;
+    int engine_on = get_audio_engine_running();
+    int listeners = rtsp_stream_get_audio_client_count() > 0;
+
+    pthread_mutex_lock(&audio_health_mutex);
+    peak = audio_input_peak;
+    audio_input_peak = 0;
+    pthread_mutex_unlock(&audio_health_mutex);
+
+    if (!engine_on || !listeners) {
+        audio_silent_since_ms = 0;
+        audio_silence_faults = 0;
+        return;
+    }
+    if (peak > AUDIO_SILENCE_PEAK_MIN) {
+        if (!audio_health_ok) {
+            PJ_LOG(3,(THIS_FILE, "Audio input recovered (peak=%d)", peak));
+        }
+        audio_silent_since_ms = 0;
+        audio_silence_faults = 0;
+        audio_health_set(1, "ok");
+        return;
+    }
+    if (audio_silent_since_ms == 0) {
+        audio_silent_since_ms = now;
+        return;
+    }
+    if (now - audio_silent_since_ms < AUDIO_SILENCE_FAULT_MS) {
+        return;
+    }
+    audio_silent_since_ms = now;
+    audio_silence_faults++;
+    PJ_LOG(1,(THIS_FILE, "Audio input digitally silent for %llu s while streaming "
+              "(peak=%d, fault %d)", AUDIO_SILENCE_FAULT_MS / 1000ULL, peak,
+              audio_silence_faults));
+    audio_health_set(0, "audio input silent");
+    if (audio_silence_faults == 1 && app_config.audio_silence_recovery_enabled) {
+        stop_audio_engine("audio-silent");
+        usleep(500000);
+        ensure_audio_engine_running("audio-recovery");
+    } else if (audio_silence_faults >= AUDIO_SILENCE_REBOOT_AFTER &&
+               app_config.audio_silence_reboot_enabled) {
+        if (sip_calling_is_call_active() || intercom_line_is_open()) {
+            PJ_LOG(2,(THIS_FILE, "Audio input still silent; reboot deferred "
+                      "(call or intercom line active)"));
+            return;
+        }
+        PJ_LOG(1,(THIS_FILE, "Audio input still silent after %d checks; rebooting",
+                  audio_silence_faults));
+        audio_health_set(0, "audio input silent - rebooting");
+        sync();
+        reboot(RB_AUTOBOOT);
+    }
+}
+
 int main(int argc, char *argv[]) {
     pj_status_t status;
     pj_caching_pool cp;
@@ -4236,6 +4421,7 @@ int main(int argc, char *argv[]) {
     mqtt_callbacks.set_vds_address = mqtt_set_vds_address_callback;
     mqtt_callbacks.set_vds_write_armed = mqtt_set_vds_write_armed_callback;
     mqtt_callbacks.read_vds_address = mqtt_read_vds_address_callback;
+    mqtt_callbacks.set_int_setting = mqtt_set_int_setting_callback;
     mqtt_init(&app_config, local_ip, &mqtt_callbacks, NULL);
     if (app_config.prometheus_enabled && prometheus_start(app_config.prometheus_port) < 0) {
         printf("Warning: Failed to start Prometheus exporter\n");
@@ -4390,6 +4576,8 @@ int main(int argc, char *argv[]) {
     unsigned long long last_nat_keepalive = monotonic_ms();
     unsigned long long last_video_reconcile = monotonic_ms();
     unsigned long long last_line_reconcile = monotonic_ms();
+    unsigned long long last_audio_health_check = monotonic_ms();
+    mqtt_publish_health(1, "ok");
 
     while (!quit_flag) {
         pj_time_val timeout = {0, 100};
@@ -4450,6 +4638,12 @@ int main(int argc, char *argv[]) {
         }
 
         vds_expire_write_arm();
+
+        if (app_config.rtsp_enabled &&
+            now - last_audio_health_check >= AUDIO_HEALTH_CHECK_MS) {
+            last_audio_health_check = now;
+            audio_health_check(now);
+        }
     }
 
     // Cleanup

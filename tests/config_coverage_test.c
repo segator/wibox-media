@@ -66,6 +66,12 @@ static int test_defaults_and_missing_file(void)
     CHECK_INT(config, video_secondary_enabled, 0);
     CHECK_INT(config, video_secondary_max_ms, 5000);
     CHECK_INT(config, rtsp_enabled, 0);
+    CHECK_INT(config, rtsp_intercom_line_enabled, 0);
+    CHECK_INT(config, rtsp_intercom_line_max_seconds, 180);
+    CHECK_INT(config, rtsp_backchannel_enabled, 1);
+    CHECK_INT(config, rtsp_backchannel_requires_line, 1);
+    CHECK_INT(config, audio_silence_recovery_enabled, 1);
+    CHECK_INT(config, audio_silence_reboot_enabled, 0);
     CHECK_INT(config, mqtt_enabled, 1);
     CHECK_INT(config, firmware_update_enabled, 1);
     CHECK_INT(config, prometheus_enabled, 1);
@@ -115,6 +121,12 @@ static int test_all_supported_keys(void)
         "rtsp_port=9554\n"
         "rtsp_auth_user='viewer'\n"
         "rtsp_auth_pass=secret\n"
+        "rtsp_intercom_line_enabled=1\n"
+        "rtsp_intercom_line_max_seconds=99999\n"
+        "rtsp_backchannel_enabled=0\n"
+        "rtsp_backchannel_requires_line=0\n"
+        "audio_silence_recovery_enabled=0\n"
+        "audio_silence_reboot_enabled=1\n"
         "video_bridge_path=/legacy/video\n"
         "audio_ai_pipe=/legacy/ai\n"
         "audio_ao_pipe=/legacy/ao\n"
@@ -186,6 +198,12 @@ static int test_all_supported_keys(void)
     CHECK_INT(config, rtsp_port, 9554);
     CHECK_STR(config, rtsp_auth_user, "viewer");
     CHECK_STR(config, rtsp_auth_pass, "secret");
+    CHECK_INT(config, rtsp_intercom_line_enabled, 1);
+    CHECK_INT(config, rtsp_intercom_line_max_seconds, 3600);
+    CHECK_INT(config, rtsp_backchannel_enabled, 0);
+    CHECK_INT(config, rtsp_backchannel_requires_line, 0);
+    CHECK_INT(config, audio_silence_recovery_enabled, 0);
+    CHECK_INT(config, audio_silence_reboot_enabled, 1);
     CHECK_STR(config, sip_listen_pipe, "/tmp/test-sip-pipe");
     CHECK_STR(config, ding_message, "TEST_DING");
     CHECK_INT(config, serial_listener_enabled, 0);

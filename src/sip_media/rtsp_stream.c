@@ -76,6 +76,12 @@ static int last_audio_client_count = -1;
 static void bc_playout_start(void);
 static void bc_playout_stop(void);
 
+/* Backchannel policy, set by the daemon (see rtsp_stream.h). */
+static volatile int rtsp_backchannel_enabled = 1;
+static rtsp_stream_backchannel_gate_t bc_gate = NULL;
+static void *bc_gate_user_data = NULL;
+static unsigned long bc_gated_frames = 0;
+
 static int count_video_clients_locked(void)
 {
     int i;
@@ -436,7 +442,8 @@ static void handle_describe(rtsp_client_t *client, int cseq, const char *req)
      * video+audio stream. */
     int req_has_backchannel = (req && find_case_substr(req, "backchannel") != NULL);
     int req_is_go2rtc = (req && find_case_substr(req, "go2rtc") != NULL);
-    int want_backchannel = req_has_backchannel || req_is_go2rtc;
+    int want_backchannel = rtsp_backchannel_enabled &&
+                           (req_has_backchannel || req_is_go2rtc);
     printf("rtsp: DESCRIBE backchannel req_hdr=%d advertise=%d\n",
            req_has_backchannel, want_backchannel);
 
@@ -492,7 +499,8 @@ static void handle_setup(rtsp_client_t *client, int cseq, const char *req,
     const char *transport = find_header(req, "Transport");
     char extra[512];
 
-    if (is_video && !rtsp_video_enabled) {
+    if ((is_video && !rtsp_video_enabled) ||
+        (is_backchannel && !rtsp_backchannel_enabled)) {
         rtsp_send_simple(client, cseq, 404, "Not Found", NULL, NULL, NULL);
         return;
     }
@@ -662,9 +670,18 @@ static void *bc_playout_thread(void *arg)
         bc_fill -= ao_frame;
         pthread_mutex_unlock(&bc_mutex);
 
-        /* Throttle a failing AO (no speaker on a bench) so it stops hammering
-         * the shared audio subsystem, re-probing now and then to recover. */
-        if (ao_ok || (++probe % 250ULL) == 0ULL) {
+        /* The daemon decides whether the speaker may play client audio right
+         * now (open line, no SIP call owning the AO). A gated frame is
+         * dropped but still paced, so playback resumes in real time. This
+         * never opens the building line. */
+        if (bc_gate && !bc_gate(bc_gate_user_data)) {
+            if ((bc_gated_frames++ % 250UL) == 0UL) {
+                printf("rtsp: backchannel audio gated (frames=%lu)\n",
+                       bc_gated_frames);
+            }
+        } else if (ao_ok || (++probe % 250ULL) == 0ULL) {
+            /* Throttle a failing AO (no speaker on a bench) so it stops
+             * hammering the shared audio subsystem, re-probing now and then. */
             ao_ok = (audio_hw_send_frame(frame, ao_frame) == 0);
         }
 
@@ -734,10 +751,11 @@ static void bc_playout_stop(void)
     pthread_mutex_unlock(&bc_mutex);
 
     pthread_join(thread, NULL);
-    printf("rtsp: backchannel playout stopped (overruns=%lu underruns=%lu)\n",
-           bc_overruns, bc_underruns);
+    printf("rtsp: backchannel playout stopped (overruns=%lu underruns=%lu "
+           "gated=%lu)\n", bc_overruns, bc_underruns, bc_gated_frames);
     bc_overruns = 0;
     bc_underruns = 0;
+    bc_gated_frames = 0;
 }
 
 /* G.711 A-law -> linear, for the backchannel level probe below. */
@@ -1461,4 +1479,16 @@ void rtsp_stream_send_audio_rtp(const unsigned char *rtp_packet, size_t len)
     if (closed) {
         notify_client_count();
     }
+}
+
+void rtsp_stream_set_backchannel_enabled(int enabled)
+{
+    rtsp_backchannel_enabled = enabled ? 1 : 0;
+}
+
+void rtsp_stream_set_backchannel_gate(rtsp_stream_backchannel_gate_t gate,
+                                      void *user_data)
+{
+    bc_gate_user_data = user_data;
+    bc_gate = gate;
 }

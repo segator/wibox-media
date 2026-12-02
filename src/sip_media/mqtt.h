@@ -35,6 +35,9 @@ typedef struct {
     void (*set_vds_address)(int address, void* user_data);
     void (*set_vds_write_armed)(int armed, void* user_data);
     void (*read_vds_address)(void* user_data);
+    /* Table-driven integer/boolean settings (see mqtt_int_settings in mqtt.c):
+     * key is the sip_media.conf key. */
+    void (*set_int_setting)(const char* key, int value, void* user_data);
 } mqtt_callbacks_t;
 
 int mqtt_init(const wibox_config_t* app_config, const char* local_ip,
@@ -54,6 +57,9 @@ void mqtt_publish_video_enabled(int enabled);
 void mqtt_publish_video_bitrate(int bitrate_kbps);
 void mqtt_publish_vds_address(int address);
 void mqtt_publish_vds_write_armed(int armed);
+void mqtt_publish_int_setting(const char* key, int value);
+/* Overall health for Home Assistant: ok=1, plus a short detail text. */
+void mqtt_publish_health(int ok, const char* detail);
 void mqtt_publish_sip_outgoing_call_enabled(int enabled);
 void mqtt_publish_hangup_on_door_unlock(int enabled);
 void mqtt_publish_outgoing_call_target(const char* target_uri);

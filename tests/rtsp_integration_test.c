@@ -19,11 +19,33 @@
 
 /* The RTSP audio backchannel plays received frames via audio_hw_send_frame();
    this integration test does not link the audio HW layer, so stub it out. */
+static volatile int bc_frames_played;
+static volatile int bc_bad_frames;
+static volatile int bc_gate_open;
+static volatile int bc_gate_calls;
+
 int audio_hw_send_frame(const unsigned char *buffer, size_t len)
 {
-    (void)buffer;
-    (void)len;
+    size_t i;
+
+    for (i = 0; buffer && i < len; i++) {
+        if (buffer[i] != 0x55) {
+            bc_bad_frames++;
+            break;
+        }
+    }
+    if (len != 160) {
+        bc_bad_frames++;
+    }
+    bc_frames_played++;
     return 0;
+}
+
+static int backchannel_gate(void *user_data)
+{
+    (void)user_data;
+    bc_gate_calls++;
+    return bc_gate_open;
 }
 
 int audio_hw_frame_size(void)
@@ -266,6 +288,121 @@ static int test_video_auth(void)
     return 0;
 }
 
+/* One interleaved RTP packet on channel 4 carrying 160 PCMA bytes (0x55), with
+ * the WebRTC-style extension header (X) and 3 bytes of padding (P). */
+static int send_backchannel_packet(int fd, unsigned short seq)
+{
+    unsigned char frame[4 + 12 + 8 + 160 + 3];
+    size_t rtp_len = sizeof(frame) - 4;
+
+    memset(frame, 0, sizeof(frame));
+    frame[0] = '$';
+    frame[1] = 4;
+    frame[2] = (unsigned char)(rtp_len >> 8);
+    frame[3] = (unsigned char)(rtp_len & 0xff);
+    frame[4] = 0x80 | 0x20 | 0x10;      /* V=2, P, X */
+    frame[5] = 8;
+    frame[6] = (unsigned char)(seq >> 8);
+    frame[7] = (unsigned char)seq;
+    frame[16 + 2] = 0;                  /* extension: 1 word */
+    frame[16 + 3] = 1;
+    frame[16 + 4] = 0xde;
+    memset(frame + 24, 0x55, 160);
+    frame[sizeof(frame) - 1] = 3;       /* padding length */
+    return send(fd, frame, sizeof(frame), 0) == (ssize_t)sizeof(frame) ? 0 : -1;
+}
+
+static int wait_frames(int minimum)
+{
+    int i;
+    for (i = 0; i < 200 && bc_frames_played < minimum; i++) {
+        usleep(10000);
+    }
+    return bc_frames_played >= minimum ? 0 : -1;
+}
+
+static int test_backchannel(void)
+{
+    char response[4096];
+    const char *require = "Require: www.onvif.org/ver20/backchannel\r\n";
+    int port = reserve_port();
+    int fd;
+    unsigned short seq;
+
+    CHECK(port > 0);
+    rtsp_stream_set_backchannel_gate(backchannel_gate, NULL);
+    rtsp_stream_set_backchannel_enabled(1);
+    CHECK(rtsp_stream_start(port, "127.0.0.1", 0, "", "") == 0);
+    fd = connect_rtsp(port);
+    CHECK(fd >= 0);
+
+    /* Plain clients never see the sendonly track. */
+    CHECK(request(fd, "DESCRIBE", "rtsp://127.0.0.1/live", 1, NULL,
+                  response, sizeof(response)) > 0);
+    CHECK(strstr(response, "trackID=2") == NULL);
+    CHECK(request(fd, "DESCRIBE", "rtsp://127.0.0.1/live", 2, require,
+                  response, sizeof(response)) > 0);
+    CHECK(strstr(response, "a=sendonly") != NULL);
+    CHECK(strstr(response, "trackID=2") != NULL);
+
+    /* UDP-only SETUP is refused so the client retries over TCP. */
+    CHECK(request(fd, "SETUP", "rtsp://127.0.0.1/live/trackID=1", 3,
+                  "Transport: RTP/AVP;unicast;client_port=5000-5001\r\n",
+                  response, sizeof(response)) > 0);
+    CHECK(strstr(response, "461 Unsupported Transport") != NULL);
+
+    CHECK(request(fd, "SETUP", "rtsp://127.0.0.1/live/trackID=2", 4,
+                  "Transport: RTP/AVP/TCP;unicast;interleaved=4-5\r\n",
+                  response, sizeof(response)) > 0);
+    CHECK(strstr(response, "200 OK") != NULL);
+    CHECK(request(fd, "PLAY", "rtsp://127.0.0.1/live", 5, NULL,
+                  response, sizeof(response)) > 0);
+    CHECK(wait_counts(0, 1) == 0);
+
+    /* Gate closed (line not open): frames are paced but never played. */
+    bc_gate_open = 0;
+    for (seq = 0; seq < 15; seq++) {
+        CHECK(send_backchannel_packet(fd, seq) == 0);
+    }
+    for (seq = 0; seq < 100 && bc_gate_calls == 0; seq++) {
+        usleep(10000);
+    }
+    CHECK(bc_gate_calls > 0);
+    CHECK(bc_frames_played == 0);
+
+    /* Gate open: exact 160-byte frames of the payload, header and padding
+     * stripped. */
+    bc_gate_open = 1;
+    for (seq = 15; seq < 40; seq++) {
+        CHECK(send_backchannel_packet(fd, seq) == 0);
+    }
+    CHECK(wait_frames(3) == 0);
+    CHECK(bc_bad_frames == 0);
+
+    CHECK(request(fd, "TEARDOWN", "rtsp://127.0.0.1/live", 6, NULL,
+                  response, sizeof(response)) > 0);
+    close(fd);
+    CHECK(wait_counts(0, 0) == 0);
+
+    /* Disabled from Home Assistant: not offered and not set up. */
+    rtsp_stream_set_backchannel_enabled(0);
+    fd = connect_rtsp(port);
+    CHECK(fd >= 0);
+    CHECK(request(fd, "DESCRIBE", "rtsp://127.0.0.1/live", 1, require,
+                  response, sizeof(response)) > 0);
+    CHECK(strstr(response, "trackID=2") == NULL);
+    CHECK(request(fd, "SETUP", "rtsp://127.0.0.1/live/trackID=2", 2,
+                  "Transport: RTP/AVP/TCP;unicast;interleaved=4-5\r\n",
+                  response, sizeof(response)) > 0);
+    CHECK(strstr(response, "404 Not Found") != NULL);
+    close(fd);
+    CHECK(wait_counts(0, 0) == 0);
+    rtsp_stream_set_backchannel_enabled(1);
+    rtsp_stream_set_backchannel_gate(NULL, NULL);
+    rtsp_stream_stop();
+    return 0;
+}
+
 int main(void)
 {
     int callback_calls = 0;
@@ -274,6 +411,7 @@ int main(void)
     CHECK(callback_video == 0 && callback_audio == 0);
     CHECK(test_audio_only(&callback_calls) == 0);
     CHECK(test_video_auth() == 0);
+    CHECK(test_backchannel() == 0);
     printf("RESULT rtsp_integration PASS callbacks=%d\n", callback_calls);
     return 0;
 }
