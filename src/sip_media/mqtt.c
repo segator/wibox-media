@@ -42,6 +42,8 @@ typedef struct {
     int rtsp_enabled;
     int developer_mode_enabled;
     int video_bitrate_kbps;
+    int vds_address;            /* last SAVE_ADDR from the MCU, -1 = unknown */
+    int vds_write_armed;
     int sip_outgoing_call_enabled;
     int hangup_on_door_unlock;
     int video_secondary_enabled;
@@ -615,7 +617,7 @@ static void publish_uart_event_config(void) {
              "\"disable_push_state\",\"f1_on\",\"f1_off\",\"hang_up_0\","
              "\"hang_up_1\",\"physical_handset_answered\",\"push_state_0\",\"push_state_1\","
              "\"mcu_state_0\",\"mcu_state_1\",\"cmd_down_long_1\","
-             "\"cmd_down_long_2\",\"start_call_panel2\",\"unknown_fb\"],"
+             "\"cmd_down_long_2\",\"start_call_panel2\",\"save_addr\",\"raw_frame\",\"unknown_fb\"],"
              "\"icon\":\"mdi:serial-port\",%s}",
              uid, state_topic, mqtt_state.base_topic, dev);
     mqtt_publish_raw(topic, payload, 1);
@@ -827,6 +829,62 @@ static void publish_secondary_camera_settings_config(void) {
     publish_number_config("secondary_camera_max_ms", "Hall Camera Duration",
                           "camera/secondary/max_ms", VIDEO_SECONDARY_MIN_MS,
                           VIDEO_SECONDARY_MAX_MS, 500, "ms", "timer-outline");
+}
+
+/*
+ * VDS address entities. A wrong address silently stops doorbell calls, so
+ * writing is deliberately two-step and never replayed: the write number and
+ * the arm switch are not retained, retained commands on them are ignored,
+ * and the daemon disarms on its own after a timeout or after one write.
+ */
+static void publish_vds_address_configs(void) {
+    char topic[256];
+    char state_topic[256];
+    char command_topic[256];
+    char uid[192];
+    char dev[512];
+    char payload[2048];
+
+    publish_sensor_config("vds_address", "VDS Address", "vds/address", "",
+                          "numeric");
+
+    discovery_topic(topic, sizeof(topic), "button", "vds_address_read");
+    topic_path(command_topic, sizeof(command_topic), "vds/address/read/set");
+    unique_id(uid, sizeof(uid), "vds_address_read");
+    device_json(dev, sizeof(dev));
+    snprintf(payload, sizeof(payload),
+             "{\"name\":\"Read VDS Address\",\"unique_id\":\"%s\","
+             "\"command_topic\":\"%s\",\"payload_press\":\"PRESS\","
+             "\"availability_topic\":\"%s\",\"entity_category\":\"diagnostic\","
+             "\"icon\":\"mdi:numeric\",%s}",
+             uid, command_topic, mqtt_state.base_topic, dev);
+    mqtt_publish_raw(topic, payload, 1);
+
+    discovery_topic(topic, sizeof(topic), "switch", "vds_address_write_armed");
+    topic_path(state_topic, sizeof(state_topic), "vds/address/write_armed");
+    topic_path(command_topic, sizeof(command_topic), "vds/address/write_armed/set");
+    unique_id(uid, sizeof(uid), "vds_address_write_armed");
+    snprintf(payload, sizeof(payload),
+             "{\"name\":\"VDS Address Write Armed\",\"unique_id\":\"%s\","
+             "\"state_topic\":\"%s\",\"command_topic\":\"%s\","
+             "\"availability_topic\":\"%s\",\"payload_on\":\"ON\","
+             "\"payload_off\":\"OFF\",\"retain\":false,"
+             "\"entity_category\":\"config\",\"icon\":\"mdi:shield-alert\",%s}",
+             uid, state_topic, command_topic, mqtt_state.base_topic, dev);
+    mqtt_publish_raw(topic, payload, 1);
+
+    discovery_topic(topic, sizeof(topic), "number", "vds_address_write");
+    topic_path(state_topic, sizeof(state_topic), "vds/address");
+    topic_path(command_topic, sizeof(command_topic), "vds/address/write/set");
+    unique_id(uid, sizeof(uid), "vds_address_write");
+    snprintf(payload, sizeof(payload),
+             "{\"name\":\"VDS Address Write\",\"unique_id\":\"%s\","
+             "\"state_topic\":\"%s\",\"command_topic\":\"%s\","
+             "\"min\":0,\"max\":249,\"step\":1,\"mode\":\"box\","
+             "\"retain\":false,\"availability_topic\":\"%s\","
+             "\"entity_category\":\"config\",\"icon\":\"mdi:numeric\",%s}",
+             uid, state_topic, command_topic, mqtt_state.base_topic, dev);
+    mqtt_publish_raw(topic, payload, 1);
 }
 
 static void publish_reboot_button_availability(void) {
@@ -1469,6 +1527,7 @@ void mqtt_publish_discovery(void) {
     publish_outgoing_call_timeout_config();
     publish_number_config("ring_snapshot_delay", "Ring Snapshot Delay",
                           "snapshot/ring_delay_ms", 0, 5000, 500, "ms", "timer-outline");
+    publish_vds_address_configs();
     publish_call_forward_switch_config();
     publish_text_config("sip_allowed_peers", "SIP Allowed Peers",
                         "sip/allowed_peers", "shield-account");
@@ -1524,6 +1583,19 @@ void mqtt_publish_video_enabled(int enabled) {
 void mqtt_publish_rtsp_enabled(int enabled) {
     mqtt_state.rtsp_enabled = enabled ? 1 : 0;
     publish_suffix("rtsp/enabled", enabled ? "ON" : "OFF", 1);
+}
+
+void mqtt_publish_vds_address(int address) {
+    char value[16];
+
+    mqtt_state.vds_address = address;
+    snprintf(value, sizeof(value), "%d", address);
+    publish_suffix("vds/address", value, 1);
+}
+
+void mqtt_publish_vds_write_armed(int armed) {
+    mqtt_state.vds_write_armed = armed ? 1 : 0;
+    publish_suffix("vds/address/write_armed", armed ? "ON" : "OFF", 1);
 }
 
 void mqtt_publish_video_bitrate(int bitrate_kbps) {
@@ -2024,6 +2096,48 @@ static void handle_mqtt_message(const char* topic, const char* payload, int reta
         return;
     }
 
+    /* VDS address: never act on a retained (replayed) command. */
+    topic_path(expected, sizeof(expected), "vds/address/write/set");
+    if (strcmp(topic, expected) == 0) {
+        if (retain) {
+            log_ignored_retained_command(topic);
+            return;
+        }
+        if (parse_int_payload(payload, &int_value) == 0 &&
+            mqtt_state.callbacks.set_vds_address) {
+            mqtt_state.callbacks.set_vds_address(int_value, mqtt_state.user_data);
+        }
+        return;
+    }
+
+    topic_path(expected, sizeof(expected), "vds/address/write_armed/set");
+    if (strcmp(topic, expected) == 0) {
+        if (retain) {
+            log_ignored_retained_command(topic);
+            return;
+        }
+        if (mqtt_state.callbacks.set_vds_write_armed) {
+            if (payload_is_on(payload)) {
+                mqtt_state.callbacks.set_vds_write_armed(1, mqtt_state.user_data);
+            } else if (payload_is_off(payload)) {
+                mqtt_state.callbacks.set_vds_write_armed(0, mqtt_state.user_data);
+            }
+        }
+        return;
+    }
+
+    topic_path(expected, sizeof(expected), "vds/address/read/set");
+    if (strcmp(topic, expected) == 0) {
+        if (retain) {
+            log_ignored_retained_command(topic);
+            return;
+        }
+        if (payload_is_on(payload) && mqtt_state.callbacks.read_vds_address) {
+            mqtt_state.callbacks.read_vds_address(mqtt_state.user_data);
+        }
+        return;
+    }
+
     topic_path(expected, sizeof(expected), "video/bitrate_kbps/set");
     if (strcmp(topic, expected) == 0) {
         if (parse_int_payload(payload, &int_value) == 0 &&
@@ -2207,6 +2321,9 @@ static int mqtt_subscribe_topics(void) {
         "sip/incoming_block_after_hangup_ms/set",
         "call/hangup_on_door_unlock_delay_ms/set",
         "developer/simulated_ding_opens_panel/set",
+        "vds/address/write/set",
+        "vds/address/write_armed/set",
+        "vds/address/read/set",
         "firmware/update/install/set",
         "firmware/update/check/set"
     };
@@ -2364,6 +2481,10 @@ static void* mqtt_thread_func(void* arg) {
         mqtt_publish_hangup_on_door_unlock_delay_ms(mqtt_state.hangup_on_door_unlock_delay_ms);
         mqtt_publish_developer_simulated_ding_opens_panel(
             mqtt_state.developer_simulated_ding_opens_panel);
+        mqtt_publish_vds_write_armed(mqtt_state.vds_write_armed);
+        if (mqtt_state.vds_address >= 0) {
+            mqtt_publish_vds_address(mqtt_state.vds_address);
+        }
         mqtt_publish_wifi_stats();
 
         while (mqtt_state.running) {
@@ -2447,6 +2568,8 @@ int mqtt_init(const wibox_config_t* app_config, const char* local_ip,
     mqtt_state.hangup_on_door_unlock_delay_ms = app_config->hangup_on_door_unlock_delay_ms;
     mqtt_state.developer_simulated_ding_opens_panel =
         app_config->developer_simulated_ding_opens_panel ? 1 : 0;
+    mqtt_state.vds_address = -1;
+    mqtt_state.vds_write_armed = 0;
     snprintf(mqtt_state.media_state, sizeof(mqtt_state.media_state), "idle");
     snprintf(mqtt_state.call_id, sizeof(mqtt_state.call_id), "none");
     mqtt_state.firmware_update_enabled = app_config->firmware_update_enabled;

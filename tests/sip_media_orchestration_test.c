@@ -50,6 +50,9 @@ static int intercom_log[64];
 static int intercom_log_len;
 static pthread_mutex_t intercom_record_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int mqtt_secondary_state;
+static int mqtt_vds_armed_state = -1;
+static unsigned char vds_frames[16][2];
+static int vds_frame_count;
 static char mqtt_secondary_reason[64];
 static int prometheus_secondary_switch_count;
 static int mqtt_secondary_enabled_state = -1;
@@ -1138,7 +1141,66 @@ static void test_audio_rx_source_filter(void) {
     rtp_socket = -1;
 }
 
+static void test_vds_address_write_guard(void) {
+    unsigned char addr_250[4] = {0xFB, 0x18, 0xFA, 0x0D};
+    unsigned char addr_2[4] = {0xFB, 0x18, 0x02, 0x1D};
+    unsigned char reset[4] = {0xFB, 0x20, 0x00, 0x2B};
+    int reboots;
+
+    reset_records();
+    vds_frame_count = 0;
+    vds_last_reported_address = -1;
+
+    /* Not armed: a write sends nothing. */
+    mqtt_set_vds_address_callback(1, NULL);
+    CHECK(vds_frame_count == 0);
+    CHECK(mqtt_vds_armed_state == 0);
+
+    /* Read with an unknown address sends the FB 10 04 query. */
+    mqtt_read_vds_address_callback(NULL);
+    CHECK(vds_frame_count == 1 && vds_frames[0][0] == 0x10 && vds_frames[0][1] == 0x04);
+
+    /* The MCU reports "unprogrammed": a read would store 4, so it is refused. */
+    handle_uart_frame(addr_250);
+    CHECK(vds_last_reported_address == 250);
+    mqtt_read_vds_address_callback(NULL);
+    CHECK(vds_frame_count == 1);
+
+    /* CMD_RESET reboots unless a write is armed. */
+    reboots = system_count;
+    handle_uart_frame(reset);
+    CHECK(system_count == reboots + 1);
+    mqtt_set_vds_write_armed_callback(1, NULL);
+    CHECK(mqtt_vds_armed_state == 1 && vds_write_is_armed());
+    handle_uart_frame(reset);
+    CHECK(system_count == reboots + 1);
+
+    /* Armed: one write (plus a read-back), then disarmed. */
+    vds_frame_count = 0;
+    mqtt_set_vds_address_callback(2, NULL);
+    CHECK(vds_frame_count == 2);
+    CHECK(vds_frames[0][0] == 0x10 && vds_frames[0][1] == 2);
+    CHECK(vds_frames[1][1] == 0x04);
+    CHECK(!vds_write_is_armed() && mqtt_vds_armed_state == 0);
+    handle_uart_frame(addr_2);
+    CHECK(vds_last_reported_address == 2);
+
+    /* A second write needs a new arm; out of range is refused but disarms. */
+    mqtt_set_vds_address_callback(3, NULL);
+    CHECK(vds_frame_count == 2);
+    mqtt_set_vds_write_armed_callback(1, NULL);
+    mqtt_set_vds_address_callback(250, NULL);
+    CHECK(vds_frame_count == 2 && !vds_write_is_armed());
+
+    /* An arm lapses on its own. */
+    mqtt_set_vds_write_armed_callback(1, NULL);
+    vds_write_armed_until_ms = monotonic_ms() - 1;
+    vds_expire_write_arm();
+    CHECK(mqtt_vds_armed_state == 0 && !vds_write_is_armed());
+}
+
 int main(void) {
+    test_vds_address_write_guard();
     test_dtmf_paths();
     test_intercom_and_call_transitions();
     test_audio_ownership();
@@ -1255,6 +1317,14 @@ int intercom_send_command(intercom_cmd_t command) {
     pthread_mutex_unlock(&intercom_record_mutex);
     return 0;
 }
+int intercom_send_frame(unsigned char cmd, unsigned char data) {
+    if (vds_frame_count < 16) {
+        vds_frames[vds_frame_count][0] = cmd;
+        vds_frames[vds_frame_count][1] = data;
+        vds_frame_count++;
+    }
+    return 0;
+}
 void intercom_cleanup(void) {}
 
 int mqtt_init(const wibox_config_t *configuration, const char *ip,
@@ -1279,6 +1349,8 @@ void mqtt_publish_outgoing_call_target(const char *target) { (void)target; }
 void mqtt_publish_outgoing_call_timeout(int timeout) { (void)timeout; }
 void mqtt_publish_ring_snapshot_delay(int delay) { (void)delay; }
 void mqtt_publish_call_forward_enabled(int enabled) { (void)enabled; }
+void mqtt_publish_vds_address(int address) { (void)address; }
+void mqtt_publish_vds_write_armed(int armed) { mqtt_vds_armed_state = armed; }
 void mqtt_publish_rtsp_enabled(int enabled) { (void)enabled; }
 void mqtt_publish_sip_allowed_peers(const char *peers) {
     snprintf(mqtt_last_allowed_peers, sizeof(mqtt_last_allowed_peers), "%s", peers ? peers : "");

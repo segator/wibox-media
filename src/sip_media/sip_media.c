@@ -124,6 +124,14 @@ static unsigned long long rtsp_line_retry_after_ms = 0;
 static int rtsp_line_open_failures = 0;
 static int rtsp_line_capped = 0;
 
+/* VDS address write guard (see mqtt_set_vds_address_callback). */
+#define VDS_ADDRESS_UNPROGRAMMED 250
+#define VDS_QUERY_DATA 0x04
+#define VDS_WRITE_ARM_MS 120000ULL
+static pthread_mutex_t vds_mutex = PTHREAD_MUTEX_INITIALIZER;
+static unsigned long long vds_write_armed_until_ms = 0;
+static int vds_last_reported_address = -1;
+
 /* Call-forward (divert) tracking, all touched only from the serial thread. */
 static int call_forward_state = -1;              /* last state the MCU reported */
 static unsigned long long call_forward_off_ms = 0;
@@ -402,6 +410,11 @@ static void mqtt_set_outgoing_call_target_callback(const char* target_uri, void*
 static void mqtt_set_outgoing_call_timeout_callback(int timeout_seconds, void* user_data);
 static void mqtt_set_ring_snapshot_delay_callback(int delay_ms, void* user_data);
 static void mqtt_set_call_forward_enabled_callback(int enabled, void* user_data);
+static void mqtt_set_vds_address_callback(int address, void* user_data);
+static void mqtt_set_vds_write_armed_callback(int armed, void* user_data);
+static void mqtt_read_vds_address_callback(void* user_data);
+static int vds_write_is_armed(void);
+static void vds_expire_write_arm(void);
 static void mqtt_set_rtsp_enabled_callback(int enabled, void* user_data);
 static void mqtt_set_sip_allowed_peers_callback(const char* peers, void* user_data);
 static void mqtt_set_sip_incoming_calls_enabled_callback(int enabled, void* user_data);
@@ -2074,7 +2087,9 @@ static void rtsp_intercom_line_sync(int viewers_present, const char* reason) {
     unsigned long long now;
 
     if (!app_config.rtsp_intercom_line_enabled) {
-        return;
+        /* Disabled (possibly just now, from Home Assistant): only release a
+         * line this module opened for viewers, never take one. */
+        viewers_present = 0;
     }
 
     pthread_mutex_lock(&rtsp_line_mutex);
@@ -2676,6 +2691,104 @@ static void mqtt_set_ring_snapshot_delay_callback(int delay_ms, void* user_data)
     mqtt_publish_ring_snapshot_delay(app_config.ring_snapshot_delay_ms);
 }
 
+/*
+ * VDS address (lives in the MCU, not in flash). Based on cmos486/wibox-media
+ * 28b880b/a8ea7af. FB 10 xx stores an address only while the MCU holds none
+ * (it then reports 250); against a programmed MCU the same frame is a status
+ * query. A wrong address makes doorbell calls vanish without any log line, so
+ * writing needs an explicit, short-lived arm from Home Assistant and disarms
+ * after one attempt. Nothing here is sent automatically.
+ */
+static int vds_write_is_armed(void) {
+    int armed;
+
+    pthread_mutex_lock(&vds_mutex);
+    armed = vds_write_armed_until_ms != 0 &&
+            monotonic_ms() < vds_write_armed_until_ms;
+    pthread_mutex_unlock(&vds_mutex);
+    return armed;
+}
+
+static void vds_set_write_armed(int armed, const char* reason) {
+    int changed;
+
+    pthread_mutex_lock(&vds_mutex);
+    changed = (vds_write_armed_until_ms != 0) != (armed != 0);
+    vds_write_armed_until_ms = armed ? monotonic_ms() + VDS_WRITE_ARM_MS : 0;
+    pthread_mutex_unlock(&vds_mutex);
+    if (changed || armed) {
+        printf("VDS address write %s (%s)\n", armed ? "armed" : "disarmed",
+               reason ? reason : "unknown");
+    }
+    mqtt_publish_vds_write_armed(armed ? 1 : 0);
+}
+
+/* Main loop: let an unused arm lapse and tell Home Assistant. */
+static void vds_expire_write_arm(void) {
+    int expired;
+
+    pthread_mutex_lock(&vds_mutex);
+    expired = vds_write_armed_until_ms != 0 &&
+              monotonic_ms() >= vds_write_armed_until_ms;
+    if (expired) {
+        vds_write_armed_until_ms = 0;
+    }
+    pthread_mutex_unlock(&vds_mutex);
+    if (expired) {
+        printf("VDS address write arm expired\n");
+        mqtt_publish_vds_write_armed(0);
+    }
+}
+
+static void mqtt_set_vds_write_armed_callback(int armed, void* user_data) {
+    (void)user_data;
+    vds_set_write_armed(armed, "mqtt");
+}
+
+static void mqtt_read_vds_address_callback(void* user_data) {
+    int last;
+    (void)user_data;
+
+    pthread_mutex_lock(&vds_mutex);
+    last = vds_last_reported_address;
+    pthread_mutex_unlock(&vds_mutex);
+    /* The query frame is FB 10 04; on an empty MCU it would store address 4. */
+    if (last == VDS_ADDRESS_UNPROGRAMMED) {
+        printf("VDS address read refused: MCU reported no address (250); a query "
+               "would program address 4. Arm and write the address instead.\n");
+        return;
+    }
+    printf("VDS address read requested\n");
+    if (intercom_send_frame(0x10, VDS_QUERY_DATA) != 0) {
+        printf("Failed to send VDS address query\n");
+    }
+}
+
+static void mqtt_set_vds_address_callback(int address, void* user_data) {
+    (void)user_data;
+
+    if (!vds_write_is_armed()) {
+        printf("VDS address write %d refused: not armed (turn on "
+               "'VDS Address Write Armed' first)\n", address);
+        mqtt_publish_vds_write_armed(0);
+        return;
+    }
+    /* One attempt per arm, whatever its outcome. */
+    vds_set_write_armed(0, "write-attempt");
+    if (address < 0 || address >= VDS_ADDRESS_UNPROGRAMMED) {
+        printf("VDS address %d out of range (0-249)\n", address);
+        return;
+    }
+    printf("Writing VDS address %d (only stored if the MCU holds none)\n", address);
+    if (intercom_send_frame(0x10, (unsigned char)address) != 0) {
+        printf("Failed to send VDS address frame\n");
+        return;
+    }
+    /* Read back. Safe now: the MCU holds an address either way. */
+    usleep(500000);
+    intercom_send_frame(0x10, VDS_QUERY_DATA);
+}
+
 static void mqtt_set_call_forward_enabled_callback(int enabled, void* user_data) {
     intercom_cmd_t cmd = enabled ? INTERCOM_CMD_ENABLE_PUSH_STATE : INTERCOM_CMD_DISABLE_PUSH_STATE;
     (void)user_data;
@@ -3136,6 +3249,26 @@ static void request_wifi_ap_mode(void) {
 static void handle_uart_frame(const unsigned char frame[4]) {
     const uart_code_def_t* def = uart_protocol_find(frame);
 
+    /*
+     * SAVE_ADDR carries the programmed VDS address in its data byte, so it
+     * cannot live in the fixed frame table. The MCU reports it on request
+     * (FB 10 04), after the address is programmed, and after it is cleared -
+     * in which case the value is 250, meaning "unprogrammed". That is the only
+     * state in which the MCU accepts a new address over the UART.
+     */
+    if (frame[0] == 0xFB && frame[1] == 0x18) {
+        int address = (int)frame[2];
+
+        PJ_LOG(3,(THIS_FILE, "VDS address reported by MCU: %d%s",
+                  address, address == 250 ? " (unprogrammed)" : ""));
+        pthread_mutex_lock(&vds_mutex);
+        vds_last_reported_address = address;
+        pthread_mutex_unlock(&vds_mutex);
+        mqtt_publish_uart_event("save_addr", "SAVE_ADDR", frame, 4, address, 1);
+        mqtt_publish_vds_address(address);
+        return;
+    }
+
     if (!def) {
         prometheus_inc_uart_unknown_frame();
         PJ_LOG(3,(THIS_FILE, "UART code unknown: %02X %02X %02X %02X",
@@ -3185,6 +3318,19 @@ static void handle_uart_frame(const unsigned char frame[4]) {
         break;
     case UART_CODE_CMD_RESET:
         prometheus_inc_uart_reset();
+        /*
+         * Five short PB2 presses clear the VDS address and produce CMD_RESET.
+         * Rebooting runs the Sofia warm-up, which writes its own address back
+         * into the empty MCU. While a VDS write is armed, stay up so the new
+         * address can be written (cmos486/wibox-media a8ea7af); otherwise keep
+         * the historical reboot.
+         */
+        if (vds_write_is_armed()) {
+            PJ_LOG(2,(THIS_FILE,
+                      "Reset command received while VDS write is armed; "
+                      "not rebooting so the address can be written"));
+            break;
+        }
         PJ_LOG(2,(THIS_FILE, "Reset command received from panel"));
         system("sync && reboot");
         break;
@@ -4082,6 +4228,9 @@ int main(int argc, char *argv[]) {
     mqtt_callbacks.request_secondary_camera = mqtt_request_secondary_camera_callback;
     mqtt_callbacks.set_video_secondary_enabled = mqtt_set_video_secondary_enabled_callback;
     mqtt_callbacks.set_video_secondary_max_ms = mqtt_set_video_secondary_max_ms_callback;
+    mqtt_callbacks.set_vds_address = mqtt_set_vds_address_callback;
+    mqtt_callbacks.set_vds_write_armed = mqtt_set_vds_write_armed_callback;
+    mqtt_callbacks.read_vds_address = mqtt_read_vds_address_callback;
     mqtt_init(&app_config, local_ip, &mqtt_callbacks, NULL);
     if (app_config.prometheus_enabled && prometheus_start(app_config.prometheus_port) < 0) {
         printf("Warning: Failed to start Prometheus exporter\n");
@@ -4294,6 +4443,8 @@ int main(int argc, char *argv[]) {
                                     rtsp_stream_get_audio_client_count() > 0,
                                     "rtsp-reconcile");
         }
+
+        vds_expire_write_arm();
     }
 
     // Cleanup

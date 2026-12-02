@@ -31,6 +31,10 @@ typedef struct {
     void (*request_secondary_camera)(int duration_ms, void* user_data);
     void (*set_video_secondary_enabled)(int enabled, void* user_data);
     void (*set_video_secondary_max_ms)(int max_ms, void* user_data);
+    /* VDS address (MCU): write needs the arm switch; see docs/vds-bus.md. */
+    void (*set_vds_address)(int address, void* user_data);
+    void (*set_vds_write_armed)(int armed, void* user_data);
+    void (*read_vds_address)(void* user_data);
 } mqtt_callbacks_t;
 
 int mqtt_init(const wibox_config_t* app_config, const char* local_ip,
@@ -48,6 +52,8 @@ void mqtt_publish_sip_call_active(int active);
 void mqtt_publish_video_active(int active);
 void mqtt_publish_video_enabled(int enabled);
 void mqtt_publish_video_bitrate(int bitrate_kbps);
+void mqtt_publish_vds_address(int address);
+void mqtt_publish_vds_write_armed(int armed);
 void mqtt_publish_sip_outgoing_call_enabled(int enabled);
 void mqtt_publish_hangup_on_door_unlock(int enabled);
 void mqtt_publish_outgoing_call_target(const char* target_uri);
