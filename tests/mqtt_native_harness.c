@@ -106,6 +106,12 @@ static void on_int_setting(const char* key, int value, void* user_data) {
     printf("CALLBACK int_setting %s=%d\n", key, value);
 }
 
+static void on_text_setting(const char* key, const char* value, void* user_data) {
+    (void)user_data;
+    mqtt_publish_text_setting(key, value);
+    printf("CALLBACK text_setting %s=%s\n", key, value);
+}
+
 static void on_vds_address(int address, void* user_data) {
     harness_state_t* state = (harness_state_t*)user_data;
     state->vds_write_count++;
@@ -293,6 +299,7 @@ int main(void) {
     callbacks.set_video_secondary_enabled = on_secondary_enabled;
     callbacks.set_video_secondary_max_ms = on_secondary_max_ms;
     callbacks.set_int_setting = on_int_setting;
+    callbacks.set_text_setting = on_text_setting;
     callbacks.set_vds_address = on_vds_address;
 
     if (mqtt_init(&config, "127.0.0.1", &callbacks, &state) != 0) {

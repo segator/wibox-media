@@ -37,6 +37,7 @@
 #include "uart_protocol.h"   // Fermax UART frame definitions and parsing
 #include "sip_acl.h"         // SIP peer allow-list
 #include "keyframe_request.h" // RTCP PLI/FIR and SIP INFO keyframe requests
+#include "video_osd.h"       // Hardware OSD status band on the main stream
 
 #define THIS_FILE "wibox-media-daemon"
 #define CONFIG_FILE "/mnt/mtd/sip_media.conf"
@@ -505,6 +506,9 @@ static void set_call_active_status(pj_bool_t active) {
     pthread_mutex_lock(&intercom_line_mirror_mutex);
     intercom_line_open_mirror = active ? 1 : 0;
     pthread_mutex_unlock(&intercom_line_mirror_mutex);
+    /* Single hook for every line open/close, whoever owns the line. Only a
+     * few stores into shared memory: never blocks the UART/SIP paths. */
+    video_osd_notify_line(active ? 1 : 0);
 }
 
 static int intercom_line_is_open(void) {
@@ -2002,6 +2006,7 @@ static int secondary_camera_revert(unsigned int generation, const char* reason) 
                   reason ? reason : "unknown"));
         mqtt_publish_secondary_camera(0, "reverted");
         force_video_worker_idr("secondary-camera-revert");
+        video_osd_notify_source_changed();
     } else {
         PJ_LOG(1,(THIS_FILE,
                   "Hall camera revert FAILED to send F1 OFF reason=%s; "
@@ -2095,6 +2100,7 @@ static int request_secondary_camera(int duration_ms, const char* source) {
     prometheus_inc_secondary_camera_switch();
     prometheus_inc_uart_f1();
     force_video_worker_idr("secondary-camera");
+    video_osd_notify_source_changed();   /* hall camera signal takes a moment */
 
     request = calloc(1, sizeof(*request));
     if (request) {
@@ -3233,6 +3239,16 @@ static void mqtt_set_int_setting_callback(const char* key, int value, void* user
     } else if (strcmp(key, "audio_silence_reboot_enabled") == 0) {
         applied = value ? 1 : 0;
         app_config.audio_silence_reboot_enabled = applied;
+    } else if (strcmp(key, "video_osd_status_enabled") == 0) {
+        applied = value ? 1 : 0;
+        app_config.video_osd_status_enabled = applied;
+        video_osd_configure(app_config.video_osd_status_enabled,
+                            app_config.video_osd_connecting_ms);
+    } else if (strcmp(key, "video_osd_connecting_ms") == 0) {
+        applied = clamp_video_osd_connecting_ms(value);
+        app_config.video_osd_connecting_ms = applied;
+        video_osd_configure(app_config.video_osd_status_enabled,
+                            app_config.video_osd_connecting_ms);
     } else if (strcmp(key, "monitor_enabled") == 0) {
         applied = value ? 1 : 0;
         app_config.monitor_enabled = applied;
@@ -3250,6 +3266,40 @@ static void mqtt_set_int_setting_callback(const char* key, int value, void* user
     }
     printf("MQTT %s set to %d\n", key, applied);
     mqtt_publish_int_setting(key, applied);
+}
+
+/* Table-driven text settings (mqtt_text_settings in mqtt.c). */
+static void mqtt_set_text_setting_callback(const char* key, const char* value,
+                                           void* user_data) {
+    char* target;
+    video_osd_overlay_t overlay;
+    (void)user_data;
+
+    if (!key) {
+        return;
+    }
+    if (strcmp(key, "video_osd_text_idle") == 0) {
+        target = app_config.video_osd_text_idle;
+        overlay = VIDEO_OSD_OVERLAY_IDLE;
+    } else if (strcmp(key, "video_osd_text_connecting") == 0) {
+        target = app_config.video_osd_text_connecting;
+        overlay = VIDEO_OSD_OVERLAY_CONNECTING;
+    } else {
+        printf("MQTT text setting %s ignored: unknown key\n", key);
+        return;
+    }
+    /* Both buffers are sizeof(app_config.video_osd_text_idle) bytes. An
+     * invalid text keeps the previous value, which is republished so Home
+     * Assistant shows what is actually in use. */
+    if (video_osd_text_validate(value ? value : "", target, sizeof(app_config.video_osd_text_idle)) != 0) {
+        printf("MQTT %s rejected (invalid UTF-8, control character or more than %d "
+               "characters); keeping '%s'\n", key, VIDEO_OSD_TEXT_MAX_CHARS, target);
+        mqtt_publish_text_setting(key, target);
+        return;
+    }
+    video_osd_set_text(overlay, target);
+    printf("MQTT %s set to '%s'\n", key, target);
+    mqtt_publish_text_setting(key, target);
 }
 
 static void mqtt_set_rtsp_enabled_callback(int enabled, void* user_data) {
@@ -4638,6 +4688,16 @@ int main(int argc, char *argv[]) {
 
     // Print loaded configuration
     config_print(&app_config);
+    /* Before any video worker fork: the workers inherit this shared page. */
+    if (video_osd_setup() == 0) {
+        video_osd_set_text(VIDEO_OSD_OVERLAY_IDLE, app_config.video_osd_text_idle);
+        video_osd_set_text(VIDEO_OSD_OVERLAY_CONNECTING,
+                           app_config.video_osd_text_connecting);
+        video_osd_configure(app_config.video_osd_status_enabled,
+                            app_config.video_osd_connecting_ms);
+    } else {
+        printf("Warning: video status overlay unavailable (shared page)\n");
+    }
 
     if (call_session_init(&current_call_session, create_call_boot_nonce()) == 0) {
         call_session_ready = 1;
@@ -4685,6 +4745,7 @@ int main(int argc, char *argv[]) {
     mqtt_callbacks.set_vds_write_armed = mqtt_set_vds_write_armed_callback;
     mqtt_callbacks.read_vds_address = mqtt_read_vds_address_callback;
     mqtt_callbacks.set_int_setting = mqtt_set_int_setting_callback;
+    mqtt_callbacks.set_text_setting = mqtt_set_text_setting_callback;
     mqtt_init(&app_config, local_ip, &mqtt_callbacks, NULL);
     if (app_config.prometheus_enabled && prometheus_start(app_config.prometheus_port) < 0) {
         printf("Warning: Failed to start Prometheus exporter\n");

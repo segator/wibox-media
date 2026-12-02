@@ -1,4 +1,5 @@
 #include "config.h"
+#include "video_osd.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -64,6 +65,12 @@ void config_init_defaults(wibox_config_t* config) {
              sizeof(config->video_h264_profile_level_id), "%s", "42e01e");
     config->video_secondary_enabled = 0;
     config->video_secondary_max_ms = VIDEO_SECONDARY_DEFAULT_MS;
+    config->video_osd_status_enabled = 0;
+    config->video_osd_connecting_ms = VIDEO_OSD_CONNECTING_MS_DEFAULT;
+    snprintf(config->video_osd_text_idle, sizeof(config->video_osd_text_idle), "%s",
+             VIDEO_OSD_TEXT_IDLE_DEFAULT);
+    snprintf(config->video_osd_text_connecting, sizeof(config->video_osd_text_connecting),
+             "%s", VIDEO_OSD_TEXT_CONNECTING_DEFAULT);
     config->monitor_enabled = 0;
     config->monitor_max_seconds = MONITOR_DEFAULT_SECONDS;
     config->ring_snapshot_delay_ms = 2000;
@@ -126,6 +133,21 @@ int config_clamp_video_secondary_max_ms(int value_ms) {
     if (value_ms < VIDEO_SECONDARY_MIN_MS) return VIDEO_SECONDARY_MIN_MS;
     if (value_ms > VIDEO_SECONDARY_MAX_MS) return VIDEO_SECONDARY_MAX_MS;
     return value_ms;
+}
+
+/* Bounded copy that never ends inside a UTF-8 multi-byte sequence. The
+ * 32-character limit is applied by video_osd_text_normalize() at runtime. */
+static void config_copy_utf8(char* out, size_t out_size, const char* value) {
+    size_t len = strlen(value);
+
+    if (len >= out_size) {
+        len = out_size - 1;
+        while (len > 0 && ((unsigned char)value[len] & 0xC0) == 0x80) {
+            len--;
+        }
+    }
+    memcpy(out, value, len);
+    out[len] = '\0';
 }
 
 int config_clamp_monitor_max_seconds(int value_seconds) {
@@ -224,6 +246,21 @@ static int parse_config_line(const char* line, wibox_config_t* config) {
     } else if (strcmp(key, "video_secondary_max_ms") == 0) {
         config->video_secondary_max_ms =
             config_clamp_video_secondary_max_ms(atoi(value));
+    } else if (strcmp(key, "video_osd_status_enabled") == 0) {
+        config->video_osd_status_enabled = atoi(value) ? 1 : 0;
+    } else if (strcmp(key, "video_osd_connecting_ms") == 0) {
+        config->video_osd_connecting_ms = atoi(value);
+        if (config->video_osd_connecting_ms < 0) {
+            config->video_osd_connecting_ms = 0;
+        } else if (config->video_osd_connecting_ms > VIDEO_OSD_CONNECTING_MS_MAX) {
+            config->video_osd_connecting_ms = VIDEO_OSD_CONNECTING_MS_MAX;
+        }
+    } else if (strcmp(key, "video_osd_text_idle") == 0) {
+        config_copy_utf8(config->video_osd_text_idle,
+                         sizeof(config->video_osd_text_idle), value);
+    } else if (strcmp(key, "video_osd_text_connecting") == 0) {
+        config_copy_utf8(config->video_osd_text_connecting,
+                         sizeof(config->video_osd_text_connecting), value);
     } else if (strcmp(key, "monitor_enabled") == 0) {
         config->monitor_enabled = atoi(value) ? 1 : 0;
     } else if (strcmp(key, "monitor_max_seconds") == 0) {
@@ -434,6 +471,10 @@ void config_print(const wibox_config_t* config) {
     printf("video_h264_profile_level_id = %s\n", config->video_h264_profile_level_id);
     printf("video_secondary_enabled = %d\n", config->video_secondary_enabled);
     printf("video_secondary_max_ms = %d\n", config->video_secondary_max_ms);
+    printf("video_osd_status_enabled = %d\n", config->video_osd_status_enabled);
+    printf("video_osd_connecting_ms = %d\n", config->video_osd_connecting_ms);
+    printf("video_osd_text_idle = %s\n", config->video_osd_text_idle);
+    printf("video_osd_text_connecting = %s\n", config->video_osd_text_connecting);
     printf("monitor_enabled = %d\n", config->monitor_enabled);
     printf("monitor_max_seconds = %d\n", config->monitor_max_seconds);
     printf("ring_snapshot_delay_ms = %d\n", config->ring_snapshot_delay_ms);

@@ -670,6 +670,59 @@ refused while disabled) and the two settings as configuration entities. A
 HomeKit switch can mirror `camera/main/state`; see
 [HomeKit Via Scrypted](homekit_scrypted.md#10-street-camera-on-demand).
 
+## Video Status Overlay
+
+Off by default (`video_osd_status_enabled=0`). While the intercom line is
+closed, and for a moment after it opens, the SoC encodes a plain blue picture;
+SIP, RTSP and HomeKit viewers cannot tell it from a broken camera. With the
+overlay on, the encoder's hardware OSD burns a small text band (white on a
+semi-opaque black band, top-left, 24 px high) into the H.264 main stream:
+
+| Line state | Band |
+| --- | --- |
+| Closed | `video_osd_text_idle` (default `No call`) |
+| Just opened (any owner: panel/handset `START_CALL`, SIP call, RTSP line hold, street camera on demand) | `video_osd_text_connecting` (default `Connecting camera…`) for `video_osd_connecting_ms` |
+| Open, after that time | nothing: the real video stays clean |
+| Hall camera switched on or back while open | the connecting text again, for the same time |
+
+```ini
+video_osd_status_enabled=0                    # Video Status Overlay (HA switch)
+video_osd_connecting_ms=3000                  # Video Status Overlay Connecting Duration (0..15000 ms)
+video_osd_text_idle=No call                   # Video Status Overlay Idle Text
+video_osd_text_connecting=Connecting camera…  # Video Status Overlay Connecting Text
+```
+
+- Texts are UTF-8, at most 32 characters. A text set from Home Assistant is
+  trimmed and then rejected if it is longer, is not valid UTF-8 or contains
+  control characters; the previous text stays in use and is republished. In
+  `sip_media.conf`, longer texts are cut at a character boundary. An empty text shows no band for that state. They are rendered at
+  runtime with a built-in 8x8 bitmap font (public-domain font8x8, scaled 2x)
+  covering printable ASCII, Latin-1 (`á à â ã ç é ê í ó ô õ ú ü ñ`, uppercase,
+  ...) and `…`; anything else is drawn as `?`. Another language only needs the two
+  texts changed.
+- The panel's analogue signal has no "signal present" indicator in the SDK
+  (`adi_vi.h` exposes none), so the connecting text uses a fixed timer.
+- The band is drawn on OSD plane 0 / area 0, which belongs to stream 0 (the
+  H.264 main stream used by SIP and RTSP). JPEG snapshots (stream 2) stay clean.
+- The video worker applies changes from its capture loop; line changes reach it
+  through a shared memory page (a few stores, no I/O), so the UART and SIP paths
+  never wait on the OSD. With the overlay off the OSD hardware is not touched.
+- If any `gadi_osd_*` call fails, the worker logs it once to
+  `/tmp/wibox-video-worker.log` (`[OSD] ... failed`) and the overlay stays off
+  for the rest of the daemon run; video and calls continue unaffected.
+- Cost: about 2 KiB of code and 1.5 KiB of font data, one 4 KiB shared page,
+  and up to 52 KiB of transient memory in the video worker while a new band is
+  rendered (only when the text or state changes).
+
+MQTT (all retained settings, `entity_category: config`):
+
+```text
+wibox/<hostname>/video/osd_status_enabled/set  = ON | OFF
+wibox/<hostname>/video/osd_connecting_ms/set   = 0..15000
+wibox/<hostname>/video/osd_text_idle/set       = <UTF-8 text, max 32 characters>
+wibox/<hostname>/video/osd_text_connecting/set = <UTF-8 text, max 32 characters>
+```
+
 ## Home Assistant / MQTT
 
 The daemon publishes Home Assistant discovery using MQTT retained config

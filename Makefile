@@ -5,7 +5,7 @@
 	test-mqtt test-call-flow test-call-session-edge test-config test-runtime-config \
 	test-uart-protocol test-sip-sdp test-sip-calling test-sip-media-orchestration test-intercom test-prometheus test-rtsp \
 	test-sip-acl test-keyframe-request test-image-tools test-boot-scripts \
-	test-audio-hw test-video-worker test-h264-annexb test-snapshot-file \
+	test-audio-hw test-video-worker test-video-osd test-h264-annexb test-snapshot-file \
 	test-firmware-update test-hardware-watchdog test-app-watchdog \
 	test-runtime-contract test-spec-coverage test-device-contract \
 	test-watchdog test-wifi-portal coverage verify-abi \
@@ -44,7 +44,7 @@ test: test-mqtt test-call-flow test-call-session-edge test-config \
 	test-runtime-config test-uart-protocol test-sip-sdp test-sip-calling \
 	test-sip-acl test-keyframe-request \
 	test-sip-media-orchestration test-intercom \
-	test-prometheus test-rtsp test-audio-hw test-video-worker \
+	test-prometheus test-rtsp test-audio-hw test-video-worker test-video-osd \
 	test-h264-annexb test-snapshot-file test-firmware-update \
 	test-hardware-watchdog test-app-watchdog test-runtime-contract \
 	test-spec-coverage test-device-contract test-watchdog test-wifi-portal \
@@ -126,7 +126,7 @@ test-sip-media-orchestration:
 			src/sip_media/config.c src/sip_media/runtime_config.c \
 			src/sip_media/call_session.c src/sip_media/uart_protocol.c \
 			src/sip_media/sip_acl.c src/sip_media/keyframe_request.c \
-			-o "$$bin"; \
+			src/sip_media/video_osd.c -o "$$bin"; \
 		"$$bin"
 
 test-intercom:
@@ -170,6 +170,13 @@ test-video-worker:
 		$(CC) -Wall -Wextra -Werror -std=gnu99 -DWIBOX_VIDEO_WORKER_TEST \
 			-Isrc/sip_media tests/video_worker_mock_test.c \
 			src/sip_media/video_worker.c -o "$$bin"; \
+		"$$bin"
+
+test-video-osd:
+	@set -e; bin=/tmp/wibox_video_osd_test; \
+		trap 'rm -f "$$bin"' EXIT; \
+		$(CC) -Wall -Wextra -Werror -std=gnu99 -pthread -Isrc/sip_media \
+			tests/video_osd_test.c src/sip_media/video_osd.c -o "$$bin"; \
 		"$$bin"
 
 test-h264-annexb:

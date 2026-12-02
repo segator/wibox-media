@@ -58,6 +58,16 @@ video_secondary_max_ms=5000
 monitor_enabled=0
 monitor_max_seconds=20
 
+# Status overlay burned into the H.264 main stream by the encoder's hardware
+# OSD, so viewers can tell the plain blue picture apart from real video: the
+# idle text while the intercom line is closed, the connecting text for
+# video_osd_connecting_ms (0-15000) after the line opens, then nothing.
+# Texts are UTF-8, at most 32 characters; an empty text shows no band.
+video_osd_status_enabled=0
+video_osd_connecting_ms=3000
+video_osd_text_idle=No call
+video_osd_text_connecting=Connecting camera…
+
 # Open the VDS bus line (Fermax auto switch-on, START_CALL) while RTSP clients
 # are connected. OFF by default: while the line is held the street panel gets
 # a busy tone and doorbell calls do not happen at all (docs/coexistence.md).

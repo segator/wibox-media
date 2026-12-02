@@ -1,4 +1,5 @@
 #include "mqtt.h"
+#include "video_osd.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -120,10 +121,47 @@ static const mqtt_int_setting_t mqtt_int_settings[] = {
     {"monitor_max_seconds", "camera/main/max_seconds",
      "Street Camera On Demand Duration", 0, MONITOR_MIN_SECONDS,
      MONITOR_MAX_SECONDS, 5, "s", "timer-outline"},
+    /* Video status overlay (hardware OSD band); see docs/sip_media.md. */
+    {"video_osd_status_enabled", "video/osd_status_enabled",
+     "Video Status Overlay", 1, 0, 1, 1, "", "subtitles-outline"},
+    {"video_osd_connecting_ms", "video/osd_connecting_ms",
+     "Video Status Overlay Connecting Duration", 0, 0, VIDEO_OSD_CONNECTING_MS_MAX,
+     500, "ms", "timer-sand"},
 };
 #define MQTT_INT_SETTING_COUNT \
     ((int)(sizeof(mqtt_int_settings) / sizeof(mqtt_int_settings[0])))
 static int mqtt_int_setting_values[sizeof(mqtt_int_settings) / sizeof(mqtt_int_settings[0])];
+
+/* Text settings, same model as mqtt_int_settings (key = sip_media.conf key). */
+typedef struct {
+    const char* key;
+    const char* suffix;
+    const char* name;
+    int max_chars;
+    const char* icon;
+} mqtt_text_setting_t;
+
+static const mqtt_text_setting_t mqtt_text_settings[] = {
+    {"video_osd_text_idle", "video/osd_text_idle",
+     "Video Status Overlay Idle Text", VIDEO_OSD_TEXT_MAX_CHARS, "format-text"},
+    {"video_osd_text_connecting", "video/osd_text_connecting",
+     "Video Status Overlay Connecting Text", VIDEO_OSD_TEXT_MAX_CHARS, "format-text"},
+};
+#define MQTT_TEXT_SETTING_COUNT \
+    ((int)(sizeof(mqtt_text_settings) / sizeof(mqtt_text_settings[0])))
+static char mqtt_text_setting_values[sizeof(mqtt_text_settings) /
+                                     sizeof(mqtt_text_settings[0])][VIDEO_OSD_TEXT_MAX_BYTES];
+
+static int mqtt_text_setting_index(const char* key) {
+    int i;
+
+    for (i = 0; key && i < MQTT_TEXT_SETTING_COUNT; i++) {
+        if (strcmp(mqtt_text_settings[i].key, key) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
 
 static void publish_int_suffix(const char* suffix, int value);
 
@@ -1380,7 +1418,7 @@ static void publish_int_setting_configs(void) {
 
 static void publish_text_config(const char* object_id, const char* name,
                                 const char* topic_suffix, const char* icon,
-                                const char* entity_category) {
+                                int max_chars, const char* entity_category) {
     char topic[256];
     char state_topic[256];
     char command_topic[256];
@@ -1399,11 +1437,22 @@ static void publish_text_config(const char* object_id, const char* name,
     snprintf(payload, sizeof(payload),
              "{\"name\":\"%s\",\"unique_id\":\"%s\","
              "\"state_topic\":\"%s\",\"command_topic\":\"%s\","
-             "\"mode\":\"text\",\"max\":255,\"retain\":true,"
+             "\"mode\":\"text\",\"max\":%d,\"retain\":true,"
              "\"availability_topic\":\"%s\",%s\"icon\":\"mdi:%s\",%s}",
-             name, uid, state_topic, command_topic, mqtt_state.base_topic,
+             name, uid, state_topic, command_topic, max_chars, mqtt_state.base_topic,
              category_part, icon, dev);
     mqtt_publish_raw(topic, payload, 1);
+}
+
+static void publish_text_setting_configs(void) {
+    int i;
+
+    for (i = 0; i < MQTT_TEXT_SETTING_COUNT; i++) {
+        const mqtt_text_setting_t* setting = &mqtt_text_settings[i];
+
+        publish_text_config(setting->key, setting->name, setting->suffix,
+                            setting->icon, setting->max_chars, "config");
+    }
 }
 
 static void publish_call_forward_switch_config(void) {
@@ -1687,7 +1736,7 @@ void mqtt_publish_discovery(void) {
     publish_vds_address_configs();
     publish_call_forward_switch_config();
     publish_text_config("sip_allowed_peers", "SIP Allowed Peers",
-                        "sip/allowed_peers", "shield-account", "config");
+                        "sip/allowed_peers", "shield-account", 255, "config");
     publish_switch_config("sip_incoming_calls_enabled", "SIP Incoming Calls Enabled",
                           "sip/incoming_enabled", "phone-incoming", "config");
     publish_number_config("sip_incoming_requires_ring", "SIP Incoming Requires Ring Within",
@@ -1706,6 +1755,7 @@ void mqtt_publish_discovery(void) {
                           "developer/simulated_ding_opens_panel", "phone-in-talk",
                           "config");
     publish_int_setting_configs();
+    publish_text_setting_configs();
     publish_health_config();
     publish_sensor_config("health_detail", "Health Detail", "health/detail",
                           "", "stethoscope", "diagnostic");
@@ -1753,6 +1803,21 @@ void mqtt_publish_vds_address(int address) {
     mqtt_state.vds_address = address;
     snprintf(value, sizeof(value), "%d", address);
     publish_suffix("vds/address", value, 1);
+}
+
+void mqtt_publish_text_setting(const char* key, const char* value) {
+    int idx = mqtt_text_setting_index(key);
+
+    if (idx < 0) {
+        return;
+    }
+    /* The reconnect replay passes the stored buffer itself; copying a string
+     * onto itself with snprintf is undefined (glibc empties it). */
+    if (value != mqtt_text_setting_values[idx]) {
+        snprintf(mqtt_text_setting_values[idx], sizeof(mqtt_text_setting_values[idx]), "%s",
+                 value ? value : "");
+    }
+    publish_suffix(mqtt_text_settings[idx].suffix, mqtt_text_setting_values[idx], 1);
 }
 
 void mqtt_publish_int_setting(const char* key, int value) {
@@ -2348,6 +2413,23 @@ static void handle_mqtt_message(const char* topic, const char* payload, int reta
         }
     }
 
+    {
+        int i;
+
+        for (i = 0; i < MQTT_TEXT_SETTING_COUNT; i++) {
+            topic_path(expected, sizeof(expected), mqtt_text_settings[i].suffix);
+            strncat(expected, "/set", sizeof(expected) - strlen(expected) - 1);
+            if (strcmp(topic, expected) != 0) {
+                continue;
+            }
+            if (mqtt_state.callbacks.set_text_setting) {
+                mqtt_state.callbacks.set_text_setting(mqtt_text_settings[i].key, payload,
+                                                      mqtt_state.user_data);
+            }
+            return;
+        }
+    }
+
     /* VDS address: never act on a retained (replayed) command. */
     topic_path(expected, sizeof(expected), "vds/address/write/set");
     if (strcmp(topic, expected) == 0) {
@@ -2604,6 +2686,14 @@ static int mqtt_subscribe_topics(void) {
             return -1;
         }
     }
+    for (i = 0; i < (size_t)MQTT_TEXT_SETTING_COUNT; i++) {
+        topic_path(topic, sizeof(topic), mqtt_text_settings[i].suffix);
+        strncat(topic, "/set", sizeof(topic) - strlen(topic) - 1);
+        if (mqtt_append_str(packet, sizeof(packet), &pos, topic) < 0 ||
+            mqtt_append_bytes(packet, sizeof(packet), &pos, (const unsigned char*)"\x00", 1) < 0) {
+            return -1;
+        }
+    }
     for (i = 0; i < (size_t)MQTT_INT_SETTING_COUNT; i++) {
         topic_path(topic, sizeof(topic), mqtt_int_settings[i].suffix);
         strncat(topic, "/set", sizeof(topic) - strlen(topic) - 1);
@@ -2751,6 +2841,10 @@ static void* mqtt_thread_func(void* arg) {
                 mqtt_publish_int_setting(mqtt_int_settings[i].key,
                                          mqtt_int_setting_values[i]);
             }
+            for (i = 0; i < MQTT_TEXT_SETTING_COUNT; i++) {
+                mqtt_publish_text_setting(mqtt_text_settings[i].key,
+                                          mqtt_text_setting_values[i]);
+            }
         }
         mqtt_publish_health(mqtt_state.health_ok, mqtt_state.health_detail);
         if (mqtt_state.vds_address >= 0) {
@@ -2862,6 +2956,14 @@ int mqtt_init(const wibox_config_t* app_config, const char* local_ip,
         app_config->monitor_enabled ? 1 : 0;
     mqtt_int_setting_values[mqtt_int_setting_index("monitor_max_seconds")] =
         config_clamp_monitor_max_seconds(app_config->monitor_max_seconds);
+    mqtt_int_setting_values[mqtt_int_setting_index("video_osd_status_enabled")] =
+        app_config->video_osd_status_enabled ? 1 : 0;
+    mqtt_int_setting_values[mqtt_int_setting_index("video_osd_connecting_ms")] =
+        app_config->video_osd_connecting_ms;
+    snprintf(mqtt_text_setting_values[mqtt_text_setting_index("video_osd_text_idle")],
+             VIDEO_OSD_TEXT_MAX_BYTES, "%s", app_config->video_osd_text_idle);
+    snprintf(mqtt_text_setting_values[mqtt_text_setting_index("video_osd_text_connecting")],
+             VIDEO_OSD_TEXT_MAX_BYTES, "%s", app_config->video_osd_text_connecting);
     snprintf(mqtt_state.media_state, sizeof(mqtt_state.media_state), "idle");
     snprintf(mqtt_state.call_id, sizeof(mqtt_state.call_id), "none");
     mqtt_state.firmware_update_enabled = app_config->firmware_update_enabled;

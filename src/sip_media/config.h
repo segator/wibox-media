@@ -29,6 +29,11 @@ typedef struct {
     // open. Off by default; installation-specific (see docs/sip_media.md).
     int video_secondary_enabled;
     int video_secondary_max_ms;
+    // Hardware OSD status band on the main stream (see video_osd.h).
+    int video_osd_status_enabled;
+    int video_osd_connecting_ms;
+    char video_osd_text_idle[128];       // UTF-8, at most 32 characters
+    char video_osd_text_connecting[128]; // UTF-8, at most 32 characters
     // Street camera on demand ("monitor"): opens the idle line with
     // START_CALL for monitor_max_seconds. Off by default (shared bus).
     int monitor_enabled;
