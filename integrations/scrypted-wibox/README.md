@@ -36,18 +36,16 @@ and runs them with `node --test`. The ffmpeg tests are skipped when `ffmpeg` is 
 
 ## Settings
 
-| Setting | Default | Notes |
-|---|---|---|
-| WiBox Host | (empty) | Required. IP or hostname of the WiBox. |
-| WiBox SIP Port | 5060 | |
-| Local SIP Port | 0 | 0 means ephemeral. |
-| Local IP Override | (empty) | The IP sent in Via, Contact and SDP. When empty, the plugin uses the interface the kernel routes to the WiBox. |
-| Max Talk Duration | 120 s | Hangs up automatically when reached. |
-| Mic Gain | 0 dB | Applied with ffmpeg `volume`. |
-| Allow talk only after a ring | on | See [Ring guard](#ring-guard-shared-building-line). |
-| Ring Window | 90 s | How long after a ring talkback is allowed. |
-| Door Lock Device | (empty) | A Scrypted `Lock` that opens this door. When it reports `Unlocked` during a talk session, the plugin hangs up after the delay below. |
-| Hang Up After Door Unlock | 5 s | Keeps video and audio for this long after the door opens, then hangs up and frees the building line. 0 means immediately. |
+- **WiBox Host** (default: empty): Required. IP or hostname of the WiBox.
+- **WiBox SIP Port** (default 5060)
+- **Local SIP Port** (default 0): 0 means ephemeral.
+- **Local IP Override** (default: empty): The IP sent in Via, Contact and SDP. When empty, the plugin uses the interface the kernel routes to the WiBox.
+- **Max Talk Duration** (default 120 s): Hangs up automatically when reached.
+- **Mic Gain** (default 0 dB): Applied with ffmpeg `volume`.
+- **Allow talk only after a ring** (default on): See [Ring guard](#ring-guard-shared-building-line).
+- **Ring Window** (default 90 s): How long after a ring talkback is allowed.
+- **Door Lock Device** (default: empty): A Scrypted `Lock` that opens this door. When it reports `Unlocked` during a talk session, the plugin hangs up after the delay below.
+- **Hang Up After Door Unlock** (default 5 s): Keeps video and audio for this long after the door opens, then hangs up and frees the building line. 0 means immediately.
 
 Settings are read again on every `startIntercom`, and the doorbell and lock listeners are
 registered again on every settings change, so changes need no plugin reload.
