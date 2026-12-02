@@ -23,8 +23,6 @@ static intercom_command_def_t command_defs[] = {
     {INTERCOM_CMD_DISABLE_PUSH_STATE,"DISABLE_PUSH_STATE","disable_push_state", {0xFB, 0x19, 0x00, 0x24}},
     {INTERCOM_CMD_F1_ON,             "F1_ON",             "f1_on",              {0xFB, 0x17, 0x01, 0x23}},
     {INTERCOM_CMD_F1_OFF,            "F1_OFF",            "f1_off",             {0xFB, 0x17, 0x00, 0x22}},
-    /* Channel 2 ("PANEL2"); unverified on hardware, see intercom.h. */
-    {INTERCOM_CMD_START_CALL_PANEL2, "START_CALL_PANEL2", "start_call_panel2",  {0xFB, 0x14, 0x11, 0x30}},
 };
 
 #define NUM_COMMANDS (sizeof(command_defs) / sizeof(command_defs[0]))

@@ -593,6 +593,8 @@ Scrypted logs:
 
 Some buildings have a second (hall) camera on the same line. When the indoor
 monitor shows it, the WiBox already captures it, so it appears in the same
-HomeKit live view without extra setup. Selecting it from the WiBox (stock
-firmware `PANEL2`, frame `FB 14 11 30`) is not implemented or verified. Do not
-send that frame on a live installation.
+HomeKit live view without extra setup. Where the hall camera is a video
+switcher on the F1 auxiliary output, the WiBox can show it during an open call
+with the `Show Hall Camera` button (F1 on for `video_secondary_max_ms`, then
+off); see `docs/sip_media.md`. Channel 2 (`PANEL2`, frame `FB 14 11 30`) is not
+the hall camera and ends an open call; the daemon never sends it.

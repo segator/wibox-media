@@ -2,9 +2,10 @@
 
 ## Component role
 
-`wibox-media-daemon` **controls hardware** here: it writes `FB 14 11 30` and
-`FB 14 01 20` to `/dev/ttySGK1`. The RX table only observes a possible
-`FB 14 11 30` acknowledgement and never changes line state from it.
+`wibox-media-daemon` **controls hardware** here: it writes F1 ON
+(`FB 17 01 23`) and F1 OFF (`FB 17 00 22`) to `/dev/ttySGK1`. It never sends
+channel 2 (`FB 14 11 30`); the RX table only logs that frame and never changes
+line state from it.
 
 ## Flow
 
@@ -17,19 +18,21 @@
    `camera/secondary` + `camera/secondary/reason = refused:<reason>` and
    counted.
 3. Otherwise, under `intercom_command_mutex` (the same mutex that serialises
-   `START_CALL`/`STOP_CALL`) it sends `START_CALL_PANEL2`, marks the switch
+   `START_CALL`/`STOP_CALL`) it sends F1 ON, marks the switch
    active with a new generation, publishes `ON`, forces an IDR and starts a
    detached revert thread.
 4. The revert thread sleeps in 50 ms steps and exits early if the generation
    changes. At the deadline it takes `intercom_command_mutex` then
-   `secondary_camera_mutex`, re-checks the generation and `call_active`, and
-   only then sends `START_CALL` (`FB 14 01 20`), publishes `OFF/reverted` and
-   forces an IDR.
+   `secondary_camera_mutex`, re-checks the generation, and only then sends
+   F1 OFF (`FB 17 00 22`), publishes `OFF/reverted` and forces an IDR. The main
+   call is never touched (no `START_CALL`/`STOP_CALL`).
 5. `clear_intercom_call_state()` (every SIP/UART/handset/snapshot close path)
-   cancels the switch by bumping the generation and publishes
-   `OFF/line_closed`. `close_intercom_call()` holds `intercom_command_mutex`
-   while sending `STOP_CALL` and clearing state, so a revert can never send
-   `START_CALL` after `STOP_CALL`.
+   and daemon shutdown call `secondary_camera_cancel()`, which bumps the
+   generation and, if the switch was active, sends F1 OFF and publishes
+   `OFF/line_closed`. Exactly one of revert/cancel claims an active switch, so
+   F1 OFF is sent once.
+6. The `F1 Function` button sends a 500 ms ON/OFF pulse; while the hall camera
+   is active it skips its OFF so the hall camera keeps its duration.
 
 Lock order is `intercom_command_mutex` → `secondary_camera_mutex`; the UART
 hang-up path takes only `secondary_camera_mutex`.

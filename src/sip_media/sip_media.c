@@ -1862,7 +1862,7 @@ static void clear_intercom_call_state(const char* reason) {
               reason ? reason : "unknown"));
     simulated_ding_panel_context_active = 0;
     set_call_active_status(PJ_FALSE);
-    /* The line is closed: a pending PANEL2 revert must never send START. */
+    /* The line is closed: switch the hall camera (F1) off if it was on. */
     secondary_camera_cancel(reason);
     mqtt_publish_call_active(0);
     prometheus_set_call_active(0);
@@ -1886,17 +1886,26 @@ static int close_intercom_call(const char* reason) {
 }
 
 /*
- * Secondary (hall) camera on intercom channel 2.
+ * Secondary (hall) camera via the F1 auxiliary output.
  *
- * Stock Sofia opens channel 2 ("PANEL2") with FB 14 11 30. Whether that frame
- * switches the video of an already open line or starts a new channel-2 call is
- * UNVERIFIED on hardware, so this path is opt-in and deliberately narrow:
+ * Verified on hardware: in this installation the hall camera is a video
+ * switcher wired to the F1 output. While F1 is ON (FB 17 01 23) the open
+ * line shows the hall camera; F1 OFF (FB 17 00 22) returns to the street
+ * panel. This mirrors holding the indoor monitor's F1 button. The MCU does
+ * not echo F1 frames.
+ *
+ * Channel 2 (FB 14 11 30) is NOT used: with channel 1 open the MCU answers
+ * HANG_UP_1 (FB 13 01 1F) and the call ends; when idle it is accepted but no
+ * camera is wired to channel 2 here (blue picture).
+ *
+ * The path is opt-in and narrow:
  *   - it only acts while the panel line is already open (call_active),
- *   - it never opens the line by itself,
- *   - it is time-limited (video_secondary_max_ms, at most 15 s),
- *   - it always reverts with START_CALL (FB 14 01 20) while the line is still
- *     open, or relies on the normal STOP_CALL when the line closes first, in
- *     which case the pending revert is cancelled and never sends START.
+ *   - it never opens, re-opens or closes the line itself,
+ *   - it is time-limited (video_secondary_max_ms, at most 15 s) and then
+ *     sends F1 OFF,
+ *   - whenever the line closes first (hang-up, STOP_CALL, SIP end) or the
+ *     daemon shuts down while it is active, F1 OFF is sent so the relay is
+ *     never left on.
  */
 static int secondary_camera_is_active(void) {
     int active;
@@ -1912,12 +1921,17 @@ static void secondary_camera_refuse(const char* reason, int still_active) {
 
     snprintf(state_reason, sizeof(state_reason), "refused:%s",
              reason ? reason : "unknown");
-    PJ_LOG(2,(THIS_FILE, "Secondary camera request refused reason=%s",
+    PJ_LOG(2,(THIS_FILE, "Hall camera (F1) request refused reason=%s",
               reason ? reason : "unknown"));
     mqtt_publish_secondary_camera(still_active, state_reason);
     prometheus_inc_secondary_camera_refused();
 }
 
+/*
+ * Called when the line closes (and on shutdown). May run with or without
+ * intercom_command_mutex held, so it does not take it; F1 OFF is a single
+ * idempotent frame and never touches the line state.
+ */
 static void secondary_camera_cancel(const char* reason) {
     int was_active;
 
@@ -1928,21 +1942,25 @@ static void secondary_camera_cancel(const char* reason) {
     pthread_mutex_unlock(&secondary_camera_mutex);
 
     if (was_active) {
+        if (intercom_send_command(INTERCOM_CMD_F1_OFF) != 0) {
+            PJ_LOG(1,(THIS_FILE,
+                      "Hall camera cancel FAILED to send F1 OFF reason=%s",
+                      reason ? reason : "unknown"));
+        }
         PJ_LOG(3,(THIS_FILE,
-                  "Secondary camera cancelled - line closed reason=%s",
+                  "Hall camera (F1) cancelled - line closed reason=%s",
                   reason ? reason : "unknown"));
         mqtt_publish_secondary_camera(0, "line_closed");
     }
 }
 
 /*
- * Returns 1 when START_CALL was sent to return to the main panel, 0 when the
- * revert was stale (cancelled/already done) or the line was no longer open,
- * -1 when the UART write failed.
+ * Returns 1 when F1 OFF was sent to return to the main panel, 0 when the
+ * revert was stale (cancelled/already done), -1 when the UART write failed.
+ * The main call is left untouched (no START_CALL/STOP_CALL).
  */
 static int secondary_camera_revert(unsigned int generation, const char* reason) {
-    int line_open = 0;
-    int rc = 0;
+    int rc;
 
     pthread_mutex_lock(&intercom_command_mutex);
     pthread_mutex_lock(&secondary_camera_mutex);
@@ -1951,32 +1969,27 @@ static int secondary_camera_revert(unsigned int generation, const char* reason) 
         pthread_mutex_unlock(&intercom_command_mutex);
         return 0;
     }
-    secondary_camera_active = 0;
+    /* New generation: the timer of this switch can no longer fire. */
     secondary_camera_generation++;
-    line_open = get_call_active_status();
-    if (line_open) {
-        mute_audio_input_for_ms(app_config.audio_line_mute_ms, "secondary-camera-revert");
-        rc = intercom_send_command(INTERCOM_CMD_START_CALL) == 0 ? 1 : -1;
+    rc = intercom_send_command(INTERCOM_CMD_F1_OFF) == 0 ? 1 : -1;
+    if (rc > 0) {
+        secondary_camera_active = 0;
     }
+    /* On failure stay active so the line-close/shutdown cancel retries F1 OFF. */
     pthread_mutex_unlock(&secondary_camera_mutex);
     pthread_mutex_unlock(&intercom_command_mutex);
 
     if (rc > 0) {
-        PJ_LOG(3,(THIS_FILE, "Secondary camera reverted to main panel reason=%s",
+        PJ_LOG(3,(THIS_FILE, "Hall camera (F1) OFF - back to main panel reason=%s",
                   reason ? reason : "unknown"));
         mqtt_publish_secondary_camera(0, "reverted");
         force_video_worker_idr("secondary-camera-revert");
-    } else if (rc < 0) {
-        PJ_LOG(1,(THIS_FILE,
-                  "Secondary camera revert FAILED to send START_CALL reason=%s; "
-                  "the line stays on PANEL2 until the call ends (STOP_CALL)",
-                  reason ? reason : "unknown"));
-        mqtt_publish_secondary_camera(0, "revert_failed");
     } else {
-        PJ_LOG(3,(THIS_FILE,
-                  "Secondary camera revert skipped - line already closed reason=%s",
+        PJ_LOG(1,(THIS_FILE,
+                  "Hall camera revert FAILED to send F1 OFF reason=%s; "
+                  "retrying when the line closes",
                   reason ? reason : "unknown"));
-        mqtt_publish_secondary_camera(0, "line_closed");
+        mqtt_publish_secondary_camera(1, "revert_failed");
     }
     return rc;
 }
@@ -2017,7 +2030,7 @@ static void* secondary_camera_revert_thread_func(void* arg) {
 }
 
 /*
- * Returns 1 when the PANEL2 frame was sent and a revert was scheduled,
+ * Returns 1 when F1 ON was sent and a revert was scheduled,
  * 0 when the request was refused, -1 on UART failure.
  */
 static int request_secondary_camera(int duration_ms, const char* source) {
@@ -2046,8 +2059,7 @@ static int request_secondary_camera(int duration_ms, const char* source) {
         secondary_camera_refuse("already_active", 1);
         return 0;
     }
-    mute_audio_input_for_ms(app_config.audio_line_mute_ms, "secondary-camera");
-    if (intercom_send_command(INTERCOM_CMD_START_CALL_PANEL2) != 0) {
+    if (intercom_send_command(INTERCOM_CMD_F1_ON) != 0) {
         pthread_mutex_unlock(&secondary_camera_mutex);
         pthread_mutex_unlock(&intercom_command_mutex);
         secondary_camera_refuse("uart_error", 0);
@@ -2059,10 +2071,11 @@ static int request_secondary_camera(int duration_ms, const char* source) {
     pthread_mutex_unlock(&intercom_command_mutex);
 
     PJ_LOG(3,(THIS_FILE,
-              "Secondary camera ON (PANEL2) for %d ms source=%s - UNVERIFIED command",
+              "Hall camera (F1) ON for %d ms source=%s",
               effective_ms, source ? source : "unknown"));
     mqtt_publish_secondary_camera(1, "active");
     prometheus_inc_secondary_camera_switch();
+    prometheus_inc_uart_f1();
     force_video_worker_idr("secondary-camera");
 
     request = calloc(1, sizeof(*request));
@@ -2077,7 +2090,7 @@ static int request_secondary_camera(int duration_ms, const char* source) {
         free(request);
     }
     /* Could not schedule the revert: restore the main panel immediately. */
-    PJ_LOG(2,(THIS_FILE, "Secondary camera revert scheduling failed - reverting now"));
+    PJ_LOG(2,(THIS_FILE, "Hall camera revert scheduling failed - F1 OFF now"));
     secondary_camera_revert(generation, "schedule-failed");
     return 1;
 }
@@ -2291,7 +2304,11 @@ static void mqtt_trigger_f1_callback(void* user_data) {
     if (intercom_send_command(INTERCOM_CMD_F1_ON) == 0) {
         prometheus_inc_uart_f1();
         usleep(500000);
-        intercom_send_command(INTERCOM_CMD_F1_OFF);
+        /* While the hall camera holds F1 on, leave it on: its own revert
+         * (timer, line close or shutdown) sends F1 OFF. */
+        if (!secondary_camera_is_active()) {
+            intercom_send_command(INTERCOM_CMD_F1_OFF);
+        }
     } else {
         printf("Failed to trigger F1 function\n");
     }
@@ -3494,9 +3511,9 @@ static void handle_uart_frame(const unsigned char frame[4]) {
         }
         break;
     case UART_CODE_START_CALL_PANEL2:
-        /* Observation only: never changes the line state. */
-        PJ_LOG(3,(THIS_FILE, "Intercom reported PANEL2 channel (secondary_active=%d)",
-                  secondary_camera_is_active()));
+        /* Observation only: never changes the line state. The daemon never
+         * sends channel 2; the hall camera uses F1. */
+        PJ_LOG(3,(THIS_FILE, "Intercom reported channel 2 (FB 14 11 30) frame"));
         break;
     case UART_CODE_CMD_DOWN_LONG_1:
         wifi_button_long_started_ms = now_ms();
@@ -4648,6 +4665,8 @@ int main(int argc, char *argv[]) {
 
     // Cleanup
     hardware_watchdog_stop(1);
+    /* Never leave the hall camera relay (F1) on across a restart. */
+    secondary_camera_cancel("shutdown");
     stop_video_session();
     stop_audio_engine("shutdown");
     stop_rtsp_service();
