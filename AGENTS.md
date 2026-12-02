@@ -50,6 +50,7 @@ For product/user context:
 - `docs/getting_started.md`
 - `docs/recovery.md`
 - `docs/sip_media.md`
+- `docs/homekit_scrypted.md`
 - `docs/updates.md`
 - `docs/architecture.md`
 
@@ -74,6 +75,8 @@ For low-level reverse-engineering context:
 - `src/firmware_update.c`: HTTPS release downloader, verifier and MTD updater.
 - `scripts/verify_image.sh`: generated image invariant checks.
 - `tests/mqtt_native_mock.py`: host MQTT/Home Assistant regression test.
+- `integrations/scrypted-wibox/`: Scrypted talk-back plugin (TypeScript,
+  `npm test`) for the HomeKit route; not part of the firmware image.
 
 ## Hardware And Device
 
