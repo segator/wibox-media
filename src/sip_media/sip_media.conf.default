@@ -28,6 +28,13 @@ rtsp_enabled=0
 rtsp_port=8554
 rtsp_auth_user=
 rtsp_auth_pass=
+# Secondary (hall) camera on intercom channel 2 (FB 14 11 30). EXPERIMENTAL and
+# untested on hardware. Only acts while the panel line is already open, then
+# reverts to the main panel (FB 14 01 20) after video_secondary_max_ms
+# (clamped 1000-15000). Keep 0 unless you are running the validation test in
+# docs/sip_media.md.
+video_secondary_enabled=0
+video_secondary_max_ms=5000
 
 # Snapshot Configuration
 ring_snapshot_delay_ms=2000

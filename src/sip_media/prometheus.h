@@ -22,5 +22,7 @@ void prometheus_inc_uart_stop_ring(void);
 void prometheus_inc_uart_reset(void);
 void prometheus_inc_uart_push_state(void);
 void prometheus_inc_uart_f1(void);
+void prometheus_inc_secondary_camera_switch(void);
+void prometheus_inc_secondary_camera_refused(void);
 
 #endif
