@@ -5,6 +5,8 @@
 # SIP Configuration
 sip_outgoing_call_enabled=1
 hangup_on_door_unlock=1
+# Delay between an MQTT door unlock and the automatic hang-up (0 = immediate).
+hangup_on_door_unlock_delay_ms=0
 outgoing_call_target=sip:1000@192.168.0.31:5060
 outgoing_call_timeout=60
 sip_port=5060
@@ -15,8 +17,16 @@ sip_incoming_calls_enabled=1
 #   auto       host of outgoing_call_target (IPv4 literal only)
 #   A.B.C.D    single IPv4 address, A.B.C.D/N for a subnet
 #   any        accept every source (previous trusted-LAN behaviour)
+# "auto" only applies while sip_outgoing_call_enabled=1. With outgoing calls
+# disabled, list the host that calls the WiBox (e.g. a talk-back server).
 # Example for a PBX plus a LAN softphone: auto,192.168.0.0/24
 sip_allowed_peers=auto
+# Reject new incoming INVITEs (486) unless a panel ring happened within this
+# many ms (0 = off, 90000 recommended): answering opens the building line.
+sip_incoming_requires_ring_ms=0
+# Reject new incoming INVITEs (486) for this many ms after the WiBox itself
+# hung up (door unlock, panel hang-up, handset). 0 = off, e.g. 10000.
+sip_incoming_block_after_hangup_ms=0
 
 # Video Configuration
 video_enabled=0
@@ -43,6 +53,9 @@ sip_listen_pipe=/tmp/pipe_sip
 
 # Message Configuration
 ding_message=DING
+
+# Developer DING (pipe/MQTT) also sends START_CALL, occupying the building line.
+developer_simulated_ding_opens_panel=0
 
 # Intercom serial listener
 serial_listener_enabled=1

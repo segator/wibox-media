@@ -59,7 +59,8 @@ static int parse_ipv4(const char *text, uint32_t *addr)
 
 /* Returns 1 when token matches, 0 when not, -1 when the token is invalid. */
 static int token_matches(const char *token, const char *target_uri,
-                         uint32_t peer_addr, int *auto_unresolved)
+                         int outgoing_enabled, uint32_t peer_addr,
+                         int *auto_state)
 {
     char copy[SIP_ACL_TOKEN_MAX];
     char host[SIP_ACL_TOKEN_MAX];
@@ -74,9 +75,15 @@ static int token_matches(const char *token, const char *target_uri,
     if (strcasecmp(token, "auto") == 0) {
         uint32_t target_addr;
 
+        if (!outgoing_enabled) {
+            if (auto_state && *auto_state == SIP_ACL_AUTO_UNUSED) {
+                *auto_state = SIP_ACL_AUTO_DISABLED;
+            }
+            return 0;
+        }
         if (!target_uri || sip_acl_uri_host(target_uri, host, sizeof(host)) != 0 ||
             parse_ipv4(host, &target_addr) != 0) {
-            if (auto_unresolved) *auto_unresolved = 1;
+            if (auto_state) *auto_state = SIP_ACL_AUTO_UNRESOLVED;
             return 1;
         }
         return target_addr == peer_addr;
@@ -103,8 +110,8 @@ static int token_matches(const char *token, const char *target_uri,
  * and matching share the tokenizer.
  */
 static int walk_tokens(const char *list, const char *target_uri,
-                       uint32_t peer_addr, int *auto_unresolved,
-                       int validate_only)
+                       int outgoing_enabled, uint32_t peer_addr,
+                       int *auto_state, int validate_only)
 {
     const char *p = list ? list : "";
     int saw_token = 0;
@@ -128,7 +135,8 @@ static int walk_tokens(const char *list, const char *target_uri,
         token[len] = '\0';
         p += len;
 
-        result = token_matches(token, target_uri, peer_addr, auto_unresolved);
+        result = token_matches(token, target_uri, outgoing_enabled, peer_addr,
+                               auto_state);
         if (result < 0) {
             invalid++;
         } else if (result > 0 && !validate_only) {
@@ -138,21 +146,56 @@ static int walk_tokens(const char *list, const char *target_uri,
 
     if (!saw_token) {
         if (validate_only) return 0;
-        return token_matches("auto", target_uri, peer_addr, auto_unresolved) > 0 ?
-               SIP_ACL_ALLOW : SIP_ACL_DENY;
+        return token_matches("auto", target_uri, outgoing_enabled, peer_addr,
+                             auto_state) > 0 ? SIP_ACL_ALLOW : SIP_ACL_DENY;
     }
     return validate_only ? invalid : SIP_ACL_DENY;
 }
 
 int sip_acl_validate(const char *allowed_peers)
 {
-    return walk_tokens(allowed_peers, NULL, 0, NULL, 1);
+    return walk_tokens(allowed_peers, NULL, 1, 0, NULL, 1);
 }
 
 int sip_acl_peer_allowed(const char *allowed_peers, const char *target_uri,
-                         uint32_t peer_addr, int *auto_unresolved)
+                         int outgoing_enabled, uint32_t peer_addr,
+                         int *auto_state)
 {
-    if (auto_unresolved) *auto_unresolved = 0;
+    int result;
+
+    if (auto_state) *auto_state = SIP_ACL_AUTO_UNUSED;
     if ((ntohl(peer_addr) >> 24) == 127U) return SIP_ACL_ALLOW;
-    return walk_tokens(allowed_peers, target_uri, peer_addr, auto_unresolved, 0);
+    result = walk_tokens(allowed_peers, target_uri, outgoing_enabled, peer_addr,
+                         auto_state, 0);
+    if (result == SIP_ACL_ALLOW && auto_state &&
+        *auto_state == SIP_ACL_AUTO_DISABLED) {
+        *auto_state = SIP_ACL_AUTO_UNUSED;  /* another token matched */
+    }
+    return result;
+}
+
+int sip_acl_auto_only_disabled(const char *allowed_peers, int outgoing_enabled)
+{
+    int auto_state = SIP_ACL_AUTO_UNUSED;
+
+    if (outgoing_enabled) return SIP_ACL_AUTO_UNUSED;
+    /* 0.0.0.0 is never a real peer: only "any"/CIDR /0 can match it. */
+    if (walk_tokens(allowed_peers, NULL, 0, 0, &auto_state, 0) == SIP_ACL_ALLOW) {
+        return SIP_ACL_AUTO_UNUSED;
+    }
+    if (auto_state != SIP_ACL_AUTO_DISABLED) return SIP_ACL_AUTO_UNUSED;
+    /* Only warn when no explicit address/subnet entries exist either. */
+    {
+        const char *p = allowed_peers ? allowed_peers : "";
+        while (*p) {
+            size_t len;
+            while (*p && (isspace((unsigned char)*p) || *p == ',')) p++;
+            len = strcspn(p, ", \t\r\n");
+            if (len && !(len == 4 && strncasecmp(p, "auto", 4) == 0)) {
+                return SIP_ACL_AUTO_UNUSED;
+            }
+            p += len;
+        }
+    }
+    return SIP_ACL_AUTO_DISABLED;
 }

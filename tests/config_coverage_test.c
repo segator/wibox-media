@@ -55,6 +55,10 @@ static int test_defaults_and_missing_file(void)
     CHECK_INT(config, outgoing_call_timeout, 60);
     CHECK_INT(config, sip_incoming_calls_enabled, 1);
     CHECK_STR(config, sip_allowed_peers, "auto");
+    CHECK_INT(config, sip_incoming_requires_ring_ms, 0);
+    CHECK_INT(config, sip_incoming_block_after_hangup_ms, 0);
+    CHECK_INT(config, hangup_on_door_unlock_delay_ms, 0);
+    CHECK_INT(config, developer_simulated_ding_opens_panel, 0);
     CHECK_INT(config, video_enabled, 0);
     CHECK_INT(config, video_bitrate_kbps, 4096);
     CHECK_INT(config, ring_snapshot_delay_ms, 2000);
@@ -85,6 +89,10 @@ static int test_all_supported_keys(void)
         "rtp_port=9000\n"
         "sip_incoming_calls_enabled=0\n"
         "sip_allowed_peers=192.0.2.5, 198.51.100.0/24\n"
+        "sip_incoming_requires_ring_ms=90000\n"
+        "sip_incoming_block_after_hangup_ms=10000\n"
+        "hangup_on_door_unlock_delay_ms=5000\n"
+        "developer_simulated_ding_opens_panel=1\n"
         "video_enabled=1\n"
         "video_rtp_port=9002\n"
         "video_payload_type=97\n"
@@ -149,6 +157,10 @@ static int test_all_supported_keys(void)
     CHECK_INT(config, rtp_port, 9000);
     CHECK_INT(config, sip_incoming_calls_enabled, 0);
     CHECK_STR(config, sip_allowed_peers, "192.0.2.5, 198.51.100.0/24");
+    CHECK_INT(config, sip_incoming_requires_ring_ms, 90000);
+    CHECK_INT(config, sip_incoming_block_after_hangup_ms, 10000);
+    CHECK_INT(config, hangup_on_door_unlock_delay_ms, 5000);
+    CHECK_INT(config, developer_simulated_ding_opens_panel, 1);
     CHECK_INT(config, video_enabled, 1);
     CHECK_INT(config, video_rtp_port, 9002);
     CHECK_INT(config, video_payload_type, 97);
