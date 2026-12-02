@@ -119,6 +119,9 @@ panel as PCMA RTP. Panel audio keeps flowing through the RTSP audio track.
 | `video_bitrate_kbps` | `2048` | Enough for D1; the stream runs continuously |
 | `sip_outgoing_call_enabled` | `0` (`SIP Outgoing Call Enabled` OFF) | No SIP target exists; a ring still publishes `ringing` |
 | `hangup_on_door_unlock` | `0` (`Hang Up on Door Unlock` OFF) | Only when the plugin's **Hang Up After Door Unlock** delay is used |
+| `sip_allowed_peers` | the Scrypted host IP (`SIP Allowed Peers`) | With outgoing SIP off, `auto` matches no host, so Scrypted's calls would get `403` |
+| `sip_incoming_requires_ring_ms` | `90000` (`SIP Incoming Requires Ring Within`) | Firmware-side ring guard: no talk-back call opens the line outside a ring |
+| `sip_incoming_block_after_hangup_ms` | `10000` (`SIP Incoming Blocked After Hang-up`) | Refuses the HomeKit re-dial right after the WiBox hangs up |
 
 `rtsp_auth_*` are file-only settings. After editing `/mnt/mtd/sip_media.conf`,
 restart the daemon (`killall wibox-media-daemon`; the watchdog starts it again)
@@ -129,9 +132,10 @@ rtsp: listening on rtsp://0.0.0.0:8554/live video=1 auth=1
 ```
 
 With `sip_outgoing_call_enabled=0`, `media/state` stays `ringing` until the
-handset answers or `outgoing_call_timeout` expires. With it on and no SIP client
-registered, the target answers `404` and `ringing` lasts only about 60 ms (the
-ring sensor script below handles both cases).
+handset answers or `outgoing_call_timeout` expires. Firmware before this change,
+with outgoing SIP on and no SIP client registered, ended `ringing` after about
+60 ms when the target answered `404`; now the ring continues. The ring sensor
+script below handles both cases.
 
 ### Scrypted
 
@@ -442,7 +446,8 @@ only when:
 
 - the plugin's SIP call is answered (talk-back after a ring);
 - a manual snapshot (`Take Snapshot`) or `AUDIO_TEST` / `VIDEO_TEST` runs;
-- the simulated `DING` (developer mode or `/tmp/pipe_sip`) runs.
+- the simulated `DING` runs with `developer_simulated_ding_opens_panel=1`
+  (off by default since this change).
 
 Keep it that way: do not disable the ring guard, and do not automate snapshots or
 simulated rings. A real ring snapshot does not open the line.
@@ -484,9 +489,10 @@ and the Home app shows a doorbell notification (with a blue snapshot, since the
 panel is not sending video).
 
 **Do not use the simulated `DING`** (`echo DING > /tmp/pipe_sip` or the developer
-`Developer Simulate Ding` button) for routine tests. It deliberately sends `START_CALL` to
-open the panel context, which occupies the shared line and keeps the panel camera
-on for a while.
+`Developer Simulate Ding` button) for routine tests on older firmware. It
+deliberately sends `START_CALL` to open the panel context, which occupies the
+shared line and keeps the panel camera on for a while. With this firmware it no
+longer does, unless **Developer Simulated DING Opens Panel** is ON.
 
 Talk-back cannot be tested this way unless the ring guard sees the ring, and it
 then opens the real line. Test it at a real ring.

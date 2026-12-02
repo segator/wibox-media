@@ -136,6 +136,70 @@ to the same audio/video runtime while RTSP clients remain connected. When
 RTSP/SIP video is already active, snapshots are taken from the secondary MJPEG
 stream at `352x288` so the D1 H.264 stream can continue uninterrupted.
 
+`video_h264_profile_level_id` sets the H.264 `profile-level-id` advertised in
+SIP and RTSP SDP. The default stays `42e01e`; the recommended value is `4d401e`
+(Main profile, level 3.0), which matches what the D1 encoder really produces.
+
+### Security and Call Behaviour
+
+The settings below can be changed from Home Assistant. HA stores the value as a
+retained MQTT command, and the daemon re-applies it on every connect. They can
+also be set in `/mnt/mtd/sip_media.conf`. Defaults keep the previous behaviour
+except where noted.
+
+| Setting (Home Assistant entity) | Default | Purpose |
+|---------------------------------|---------|---------|
+| `sip_allowed_peers` (SIP Allowed Peers) | `auto` | Hosts allowed to send SIP. `auto` = the host of `outgoing_call_target`, **only while outgoing SIP is enabled**. Add IPv4 addresses or subnets, e.g. `auto,192.168.0.0/24`, or `any`. |
+| `sip_incoming_calls_enabled` (SIP Incoming Calls Enabled) | `1` | Auto-answer direct incoming calls, or decline them with `603`. |
+| `sip_incoming_requires_ring_ms` (SIP Incoming Requires Ring Within) | `0` (off) | Ring guard: accept a new incoming call only this long after a panel ring. `90000` is recommended, because answering opens the shared building line. |
+| `sip_incoming_block_after_hangup_ms` (SIP Incoming Blocked After Hang-up) | `0` (off) | No-reanswer window: refuse new calls this long after the WiBox itself hung up (door unlock, panel, handset), e.g. `10000`. |
+| `hangup_on_door_unlock_delay_ms` (Hang Up Delay After Door Unlock) | `0` | With `hangup_on_door_unlock=1`, keep the call, and the visitor's video, this long after an MQTT unlock. |
+| `developer_simulated_ding_opens_panel` (Developer Simulated DING Opens Panel) | `0` | A simulated `DING` no longer sends `START_CALL`, so it does not occupy the building line. Set to `1` only on a bench. |
+
+Other behaviour:
+
+- SIP requests must belong to the current call (Call-ID and tags). A SIP INFO
+  `#` outside an established call never opens the door.
+- Incoming RTP is accepted only from the call's peer.
+- A doorbell ring stays `ringing` until the handset answers, the panel hangs up,
+  a call is established or the ring timeout expires, even if the outgoing SIP
+  call fails (e.g. `404`).
+- The **Hang Up on Door Unlock** switch now works from Home Assistant. In
+  v0.18.x its command topic was not subscribed.
+
+Details: [Runtime](docs/sip_media.md#sip-peer-scoping). For the Apple Home
+setup see [HomeKit via Scrypted](docs/homekit_scrypted.md).
+
+### Release Images and Install Checks
+
+Release images are padded with `0xff` to a 64 KiB multiple plus one spare
+64 KiB block, and they never exceed the `mtd4` size (`0x00b10000` bytes).
+cramfs ignores the padding. It makes the first-install `dd` to
+`/dev/mtdblock4` safe on units that otherwise lose the end of the image
+(upstream issue #57). The image MD5 covers the padded file.
+`make verify-image` and `scripts/check_image_header.sh` check the size, the
+cramfs header and the padding.
+
+`/usr/bin/firmware_update --image` accepts only cramfs images that fit the
+partition, and it locks its memory before erasing `mtd4`.
+
+### Upgrading from v0.18.x
+
+- **If another host calls the WiBox** (for example Scrypted talk-back, or a
+  softphone) and the WiBox does not call out (`sip_outgoing_call_enabled=0`):
+  set **SIP Allowed Peers** to that host's IP **before or right after
+  upgrading**. Otherwise its calls are rejected with `403`, and the log explains
+  why.
+- With outgoing SIP enabled and the caller being the PBX in
+  `outgoing_call_target`, nothing changes.
+- Recommended for HomeKit/Scrypted: **SIP Incoming Requires Ring Within**
+  `90000` and **SIP Incoming Blocked After Hang-up** `10000`.
+- The developer simulated `DING` no longer opens the panel line by default.
+- Boot telnet now starts only if Dropbear fails, or when
+  `/mnt/mtd/telnet_enabled` exists.
+- The weekly Saturday 03:15 reboot is kept, and can be changed in
+  `/mnt/mtd/reboot_schedule`.
+
 ## Runtime Model
 
 At boot, `run.sh` initializes hardware, WiFi and SSH, runs a short Sofia warmup
