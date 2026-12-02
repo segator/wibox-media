@@ -31,7 +31,7 @@ jobs:
     name: Build firmware image
     runs-on: ubuntu-24.04
     env:
-      WIBOX_BUILD_IMAGE: ${{ vars.WIBOX_BUILD_IMAGE || 'ghcr.io/segator/wibox-build:latest' }}
+      WIBOX_BUILD_IMAGE: ${{ vars.WIBOX_BUILD_IMAGE || format('ghcr.io/{0}/wibox-build:latest', github.repository_owner) }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -97,6 +97,7 @@ jobs:
             WIBOX_BUILD_TIMESTAMP="${WIBOX_BUILD_TIMESTAMP}" \
             make build
           make verify-image
+          make verify-abi
 
       - name: Package firmware artifact
         id: package
