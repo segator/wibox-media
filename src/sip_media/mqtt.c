@@ -48,6 +48,12 @@ typedef struct {
     int outgoing_call_timeout;
     int ring_snapshot_delay_ms;
     int call_forward_enabled;
+    char sip_allowed_peers[256];
+    int sip_incoming_calls_enabled;
+    int sip_incoming_requires_ring_ms;
+    int sip_incoming_block_after_hangup_ms;
+    int hangup_on_door_unlock_delay_ms;
+    int developer_simulated_ding_opens_panel;
     char media_state[CALL_SESSION_STATE_SIZE];
     char call_id[CALL_SESSION_ID_SIZE];
     int firmware_update_enabled;
@@ -1077,6 +1083,61 @@ static void publish_hangup_on_door_unlock_switch_config(void) {
     mqtt_publish_raw(topic, payload, 1);
 }
 
+static void publish_switch_config(const char* object_id, const char* name,
+                                  const char* topic_suffix, const char* icon,
+                                  const char* entity_category) {
+    char topic[256];
+    char state_topic[256];
+    char command_topic[256];
+    char uid[192];
+    char dev[512];
+    char payload[2048];
+    char category_part[64] = "";
+
+    discovery_topic(topic, sizeof(topic), "switch", object_id);
+    topic_path(state_topic, sizeof(state_topic), topic_suffix);
+    snprintf(command_topic, sizeof(command_topic), "%s/%s/set",
+             mqtt_state.base_topic, topic_suffix);
+    unique_id(uid, sizeof(uid), object_id);
+    device_json(dev, sizeof(dev));
+    if (entity_category && entity_category[0]) {
+        snprintf(category_part, sizeof(category_part),
+                 "\"entity_category\":\"%s\",", entity_category);
+    }
+    snprintf(payload, sizeof(payload),
+             "{\"name\":\"%s\",\"unique_id\":\"%s\","
+             "\"state_topic\":\"%s\",\"command_topic\":\"%s\","
+             "\"availability_topic\":\"%s\",\"payload_on\":\"ON\","
+             "\"payload_off\":\"OFF\",\"retain\":true,%s\"icon\":\"mdi:%s\",%s}",
+             name, uid, state_topic, command_topic, mqtt_state.base_topic,
+             category_part, icon, dev);
+    mqtt_publish_raw(topic, payload, 1);
+}
+
+static void publish_text_config(const char* object_id, const char* name,
+                                const char* topic_suffix, const char* icon) {
+    char topic[256];
+    char state_topic[256];
+    char command_topic[256];
+    char uid[192];
+    char dev[512];
+    char payload[2048];
+
+    discovery_topic(topic, sizeof(topic), "text", object_id);
+    topic_path(state_topic, sizeof(state_topic), topic_suffix);
+    snprintf(command_topic, sizeof(command_topic), "%s/%s/set",
+             mqtt_state.base_topic, topic_suffix);
+    unique_id(uid, sizeof(uid), object_id);
+    device_json(dev, sizeof(dev));
+    snprintf(payload, sizeof(payload),
+             "{\"name\":\"%s\",\"unique_id\":\"%s\","
+             "\"state_topic\":\"%s\",\"command_topic\":\"%s\","
+             "\"mode\":\"text\",\"max\":255,\"retain\":true,"
+             "\"availability_topic\":\"%s\",\"icon\":\"mdi:%s\",%s}",
+             name, uid, state_topic, command_topic, mqtt_state.base_topic, icon, dev);
+    mqtt_publish_raw(topic, payload, 1);
+}
+
 static void publish_call_forward_switch_config(void) {
     char topic[256];
     char state_topic[256];
@@ -1347,6 +1408,24 @@ void mqtt_publish_discovery(void) {
     publish_number_config("ring_snapshot_delay", "Ring Snapshot Delay",
                           "snapshot/ring_delay_ms", 0, 5000, 500, "ms", "timer-outline");
     publish_call_forward_switch_config();
+    publish_text_config("sip_allowed_peers", "SIP Allowed Peers",
+                        "sip/allowed_peers", "shield-account");
+    publish_switch_config("sip_incoming_calls_enabled", "SIP Incoming Calls Enabled",
+                          "sip/incoming_enabled", "phone-incoming", NULL);
+    publish_number_config("sip_incoming_requires_ring", "SIP Incoming Requires Ring Within",
+                          "sip/incoming_requires_ring_ms", 0, 600000, 1000, "ms",
+                          "bell-ring-outline");
+    publish_number_config("sip_incoming_block_after_hangup",
+                          "SIP Incoming Blocked After Hang-up",
+                          "sip/incoming_block_after_hangup_ms", 0, 60000, 1000, "ms",
+                          "phone-cancel");
+    publish_number_config("hangup_on_door_unlock_delay", "Hang Up Delay After Door Unlock",
+                          "call/hangup_on_door_unlock_delay_ms", 0, 30000, 500, "ms",
+                          "timer-sand");
+    publish_switch_config("developer_simulated_ding_opens_panel",
+                          "Developer Simulated DING Opens Panel",
+                          "developer/simulated_ding_opens_panel", "phone-in-talk",
+                          "config");
 }
 
 void mqtt_publish_online(void) {
@@ -1432,6 +1511,43 @@ void mqtt_publish_ring_snapshot_delay(int delay_ms) {
 void mqtt_publish_call_forward_enabled(int enabled) {
     mqtt_state.call_forward_enabled = enabled ? 1 : 0;
     publish_suffix("call_forward/enabled", enabled ? "ON" : "OFF", 1);
+}
+
+void mqtt_publish_sip_allowed_peers(const char* peers) {
+    snprintf(mqtt_state.sip_allowed_peers, sizeof(mqtt_state.sip_allowed_peers), "%s",
+             peers && peers[0] ? peers : "auto");
+    publish_suffix("sip/allowed_peers", mqtt_state.sip_allowed_peers, 1);
+}
+
+void mqtt_publish_sip_incoming_calls_enabled(int enabled) {
+    mqtt_state.sip_incoming_calls_enabled = enabled ? 1 : 0;
+    publish_suffix("sip/incoming_enabled", enabled ? "ON" : "OFF", 1);
+}
+
+static void publish_int_suffix(const char* suffix, int value) {
+    char text[32];
+    snprintf(text, sizeof(text), "%d", value);
+    publish_suffix(suffix, text, 1);
+}
+
+void mqtt_publish_sip_incoming_requires_ring_ms(int value_ms) {
+    mqtt_state.sip_incoming_requires_ring_ms = value_ms;
+    publish_int_suffix("sip/incoming_requires_ring_ms", value_ms);
+}
+
+void mqtt_publish_sip_incoming_block_after_hangup_ms(int value_ms) {
+    mqtt_state.sip_incoming_block_after_hangup_ms = value_ms;
+    publish_int_suffix("sip/incoming_block_after_hangup_ms", value_ms);
+}
+
+void mqtt_publish_hangup_on_door_unlock_delay_ms(int value_ms) {
+    mqtt_state.hangup_on_door_unlock_delay_ms = value_ms;
+    publish_int_suffix("call/hangup_on_door_unlock_delay_ms", value_ms);
+}
+
+void mqtt_publish_developer_simulated_ding_opens_panel(int enabled) {
+    mqtt_state.developer_simulated_ding_opens_panel = enabled ? 1 : 0;
+    publish_suffix("developer/simulated_ding_opens_panel", enabled ? "ON" : "OFF", 1);
 }
 
 static void mqtt_publish_developer_mode(int enabled) {
@@ -1828,6 +1944,66 @@ static void handle_mqtt_message(const char* topic, const char* payload, int reta
         return;
     }
 
+    topic_path(expected, sizeof(expected), "sip/allowed_peers/set");
+    if (strcmp(topic, expected) == 0) {
+        if (mqtt_state.callbacks.set_sip_allowed_peers) {
+            mqtt_state.callbacks.set_sip_allowed_peers(payload, mqtt_state.user_data);
+        }
+        return;
+    }
+
+    topic_path(expected, sizeof(expected), "sip/incoming_enabled/set");
+    if (strcmp(topic, expected) == 0) {
+        if (payload_is_on(payload) && mqtt_state.callbacks.set_sip_incoming_calls_enabled) {
+            mqtt_state.callbacks.set_sip_incoming_calls_enabled(1, mqtt_state.user_data);
+        } else if (payload_is_off(payload) && mqtt_state.callbacks.set_sip_incoming_calls_enabled) {
+            mqtt_state.callbacks.set_sip_incoming_calls_enabled(0, mqtt_state.user_data);
+        }
+        return;
+    }
+
+    topic_path(expected, sizeof(expected), "sip/incoming_requires_ring_ms/set");
+    if (strcmp(topic, expected) == 0) {
+        if (parse_int_payload(payload, &int_value) == 0 &&
+            mqtt_state.callbacks.set_sip_incoming_requires_ring_ms) {
+            mqtt_state.callbacks.set_sip_incoming_requires_ring_ms(int_value,
+                                                                   mqtt_state.user_data);
+        }
+        return;
+    }
+
+    topic_path(expected, sizeof(expected), "sip/incoming_block_after_hangup_ms/set");
+    if (strcmp(topic, expected) == 0) {
+        if (parse_int_payload(payload, &int_value) == 0 &&
+            mqtt_state.callbacks.set_sip_incoming_block_after_hangup_ms) {
+            mqtt_state.callbacks.set_sip_incoming_block_after_hangup_ms(int_value,
+                                                                        mqtt_state.user_data);
+        }
+        return;
+    }
+
+    topic_path(expected, sizeof(expected), "call/hangup_on_door_unlock_delay_ms/set");
+    if (strcmp(topic, expected) == 0) {
+        if (parse_int_payload(payload, &int_value) == 0 &&
+            mqtt_state.callbacks.set_hangup_on_door_unlock_delay_ms) {
+            mqtt_state.callbacks.set_hangup_on_door_unlock_delay_ms(int_value,
+                                                                    mqtt_state.user_data);
+        }
+        return;
+    }
+
+    topic_path(expected, sizeof(expected), "developer/simulated_ding_opens_panel/set");
+    if (strcmp(topic, expected) == 0) {
+        if (payload_is_on(payload) &&
+            mqtt_state.callbacks.set_developer_simulated_ding_opens_panel) {
+            mqtt_state.callbacks.set_developer_simulated_ding_opens_panel(1, mqtt_state.user_data);
+        } else if (payload_is_off(payload) &&
+                   mqtt_state.callbacks.set_developer_simulated_ding_opens_panel) {
+            mqtt_state.callbacks.set_developer_simulated_ding_opens_panel(0, mqtt_state.user_data);
+        }
+        return;
+    }
+
     topic_path(expected, sizeof(expected), "firmware/update/install/set");
     if (strcmp(topic, expected) == 0) {
         if (retain) {
@@ -1873,13 +2049,20 @@ static int mqtt_subscribe_topics(void) {
         "rtsp/enabled/set",
         "video/bitrate_kbps/set",
         "call/outgoing_enabled/set",
+        "call/hangup_on_door_unlock/set",
         "call/target_uri/set",
         "call/timeout_seconds/set",
         "call_forward/enabled/set",
+        "sip/allowed_peers/set",
+        "sip/incoming_enabled/set",
+        "sip/incoming_requires_ring_ms/set",
+        "sip/incoming_block_after_hangup_ms/set",
+        "call/hangup_on_door_unlock_delay_ms/set",
+        "developer/simulated_ding_opens_panel/set",
         "firmware/update/install/set",
         "firmware/update/check/set"
     };
-    unsigned char packet[2048];
+    unsigned char packet[4096];
     unsigned char response[64];
     unsigned char type;
     size_t pos = 0;
@@ -2015,6 +2198,14 @@ static void* mqtt_thread_func(void* arg) {
         mqtt_publish_outgoing_call_timeout(mqtt_state.outgoing_call_timeout);
         mqtt_publish_ring_snapshot_delay(mqtt_state.ring_snapshot_delay_ms);
         mqtt_publish_call_forward_enabled(mqtt_state.call_forward_enabled);
+        mqtt_publish_sip_allowed_peers(mqtt_state.sip_allowed_peers);
+        mqtt_publish_sip_incoming_calls_enabled(mqtt_state.sip_incoming_calls_enabled);
+        mqtt_publish_sip_incoming_requires_ring_ms(mqtt_state.sip_incoming_requires_ring_ms);
+        mqtt_publish_sip_incoming_block_after_hangup_ms(
+            mqtt_state.sip_incoming_block_after_hangup_ms);
+        mqtt_publish_hangup_on_door_unlock_delay_ms(mqtt_state.hangup_on_door_unlock_delay_ms);
+        mqtt_publish_developer_simulated_ding_opens_panel(
+            mqtt_state.developer_simulated_ding_opens_panel);
         mqtt_publish_wifi_stats();
 
         while (mqtt_state.running) {
@@ -2079,6 +2270,15 @@ int mqtt_init(const wibox_config_t* app_config, const char* local_ip,
     mqtt_state.outgoing_call_timeout = app_config->outgoing_call_timeout;
     mqtt_state.ring_snapshot_delay_ms = app_config->ring_snapshot_delay_ms;
     mqtt_state.call_forward_enabled = app_config->serial_listener_enabled ? 1 : 0;
+    snprintf(mqtt_state.sip_allowed_peers, sizeof(mqtt_state.sip_allowed_peers), "%s",
+             app_config->sip_allowed_peers[0] ? app_config->sip_allowed_peers : "auto");
+    mqtt_state.sip_incoming_calls_enabled = app_config->sip_incoming_calls_enabled ? 1 : 0;
+    mqtt_state.sip_incoming_requires_ring_ms = app_config->sip_incoming_requires_ring_ms;
+    mqtt_state.sip_incoming_block_after_hangup_ms =
+        app_config->sip_incoming_block_after_hangup_ms;
+    mqtt_state.hangup_on_door_unlock_delay_ms = app_config->hangup_on_door_unlock_delay_ms;
+    mqtt_state.developer_simulated_ding_opens_panel =
+        app_config->developer_simulated_ding_opens_panel ? 1 : 0;
     snprintf(mqtt_state.media_state, sizeof(mqtt_state.media_state), "idle");
     snprintf(mqtt_state.call_id, sizeof(mqtt_state.call_id), "none");
     mqtt_state.firmware_update_enabled = app_config->firmware_update_enabled;
