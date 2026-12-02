@@ -23,6 +23,9 @@ if [ ! -x "${LOCAL_BIN}" ]; then
   exit 1
 fi
 
+# Size limit, cramfs magic/superblock and #57 padding (no Docker needed).
+"$(dirname "$0")/check_image_header.sh" --require-padding "${IMAGE}"
+
 docker_root_sh "rm -rf '/build/${ROOT}'"
 
 echo "[*] Extracting ${IMAGE}"
@@ -48,6 +51,7 @@ require_absent() {
 require_file "bin/wibox-media-daemon"
 require_file "bin/firmware_update"
 require_file "bin/app_watchdog.sh"
+require_file "bin/reboot_schedule.sh"
 require_file "etc/sip_media.conf.default"
 require_file "etc/wibox-release"
 require_file "run.sh"
