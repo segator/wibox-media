@@ -55,7 +55,11 @@ The custom `run.sh`:
 
 - initializes GPIO and LEDs;
 - brings up `eth0` as `192.168.1.10`;
-- starts telnet briefly, then Dropbear SSH when available;
+- starts Dropbear SSH; root telnet starts only if Dropbear is missing or fails,
+  or when `/mnt/mtd/telnet_enabled` exists;
+- installs cron jobs, including the periodic reboot from
+  `/mnt/mtd/reboot_schedule` (missing/empty: Saturday 03:15, `off`: disabled,
+  or a five-field cron schedule such as `30 4 * * 0`);
 - loads media, audio, sensor and WiFi kernel modules;
 - runs `Sofia_temp.sh` once for video hardware warmup;
 - selects station mode or the provisioning AP after warmup;

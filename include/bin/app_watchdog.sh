@@ -11,6 +11,9 @@ LOG_MAX_SIZE="${5:-100}"  # KB
 OTA_GUARD="${WIBOX_OTA_GUARD_PATH:-/tmp/wibox-firmware-update-critical}"
 LOG_ROTATE_INTERVAL="${WIBOX_LOG_ROTATE_INTERVAL_SECONDS:-300}"
 APP_PID=""
+# The script(1) pipeline below reports tee's status, not the daemon's, so the
+# wrapped command records the real exit status here.
+RC_FILE="${WIBOX_WATCHDOG_RC_PATH:-/tmp/${APP_NAME}.exitstatus}"
 
 case "$LOG_ROTATE_INTERVAL" in
     ''|*[!0-9]*|0) LOG_ROTATE_INTERVAL=300 ;;
@@ -109,6 +112,30 @@ wait_for_ota_guard() {
     fi
 }
 
+# Turn a shell exit status into a readable description. Statuses above 128
+# mean the process was killed by signal (status - 128), e.g. 134 = SIGABRT.
+describe_exit() {
+    code="$1"
+    case "$code" in
+        ''|*[!0-9]*)
+            echo "code unknown (exit status not recorded)"
+            return
+            ;;
+    esac
+    if [ "$code" -gt 128 ] && [ "$code" -lt 192 ]; then
+        sig=$((code - 128))
+        name=$(kill -l "$sig" 2>/dev/null || true)
+        case "$name" in
+            ''|*[!A-Z0-9+-]*) name="" ;;
+            SIG*) ;;
+            *) name="SIG$name" ;;
+        esac
+        echo "code $code (killed by signal $sig${name:+ $name})"
+    else
+        echo "code $code"
+    fi
+}
+
 # Initial log entries
 echo "Starting $APP_NAME watchdog (PID: $$)..." >> "$LOG_FILE"
 echo "App path: $APP_PATH" >> "$LOG_FILE"
@@ -124,23 +151,30 @@ while true; do
 
     # Start the application with logging (busybox compatible with immediate flushing)
     # Method 1: Try script command for line buffering (creates PTY)
+    rm -f "$RC_FILE"
     if [ "${WIBOX_WATCHDOG_DIRECT:-0}" != "1" ] && command -v script >/dev/null 2>&1; then
         # script creates a pseudo-terminal which forces line buffering
         # Filter out carriage returns (^M) that script can introduce
-        script -q -c "$APP_PATH" /dev/null 2>&1 | tr -d '\r' | tee -a "$LOG_FILE" >/dev/null &
+        script -q -c "$APP_PATH; echo \$? > '$RC_FILE'" /dev/null 2>&1 | tr -d '\r' | tee -a "$LOG_FILE" >/dev/null &
         APP_PID=$!
+        USE_RC_FILE=1
     else
         # Method 2: Direct redirection (no tee delay, but no console output)
         $APP_PATH >> "$LOG_FILE" 2>&1 &
         APP_PID=$!
+        USE_RC_FILE=0
     fi
 
     # Wait for the process to finish
     wait $APP_PID
     EXIT_CODE=$?
+    if [ "$USE_RC_FILE" = 1 ]; then
+        EXIT_CODE=$(cat "$RC_FILE" 2>/dev/null | tr -d ' \r\n')
+        rm -f "$RC_FILE"
+    fi
 
     # If we get here, the app crashed or exited
-    echo "$(date): $APP_NAME (PID: $APP_PID) exited with code $EXIT_CODE, restarting in ${RESTART_DELAY}s..." >> "$LOG_FILE"
+    echo "$(date): $APP_NAME (PID: $APP_PID) exited with $(describe_exit "$EXIT_CODE"), restarting in ${RESTART_DELAY}s..." >> "$LOG_FILE"
     if [ ! -f "$OTA_GUARD" ]; then
         sleep "$RESTART_DELAY"
     fi

@@ -105,4 +105,39 @@ done
 grep -q 'Log rotated by background process' "$LOG"
 stop_watchdog
 
+# A crash by signal is reported as such, not as a clean exit.
+CRASH_APP="$TMP_DIR/crash-app.sh"
+printf '%s\n' '#!/bin/sh' 'echo start >> "$APP_START_FILE"' 'kill -ABRT $$' > "$CRASH_APP"
+chmod +x "$CRASH_APP"
+STARTS="$TMP_DIR/crash.starts"
+LOG="$TMP_DIR/crash.log"
+APP_START_FILE="$STARTS" WIBOX_WATCHDOG_DIRECT=1 \
+WIBOX_OTA_GUARD_PATH="$TMP_DIR/crash.guard" WIBOX_LOG_ROTATE_INTERVAL_SECONDS=60 \
+    sh include/bin/app_watchdog.sh fake "$CRASH_APP" "$LOG" 0 64 &
+WATCHDOG_PID=$!
+wait_for_lines "$STARTS" 2
+grep -q 'exited with code 134 (killed by signal 6 SIGABRT)' "$LOG"
+stop_watchdog
+
+# Through script(1) the pipeline status is tee's; the real status must win.
+if command -v script >/dev/null 2>&1 &&
+   script -q -c true /dev/null >/dev/null 2>&1; then
+    STARTS="$TMP_DIR/script.starts"
+    LOG="$TMP_DIR/script.log"
+    APP_START_FILE="$STARTS" WIBOX_WATCHDOG_RC_PATH="$TMP_DIR/script.rc" \
+    WIBOX_OTA_GUARD_PATH="$TMP_DIR/script.guard" WIBOX_LOG_ROTATE_INTERVAL_SECONDS=60 \
+        sh include/bin/app_watchdog.sh fake "$APP" "$LOG" 0 64 &
+    WATCHDOG_PID=$!
+    wait_for_lines "$STARTS" 2
+    sleep 0.2
+    grep -q 'exited with code 7, restarting' "$LOG"
+    if grep -q 'exited with code 0' "$LOG"; then
+        echo "script mode logged tee status instead of the app status" >&2
+        exit 1
+    fi
+    stop_watchdog
+else
+    echo "SKIP app_watchdog script(1) mode: script -c unavailable"
+fi
+
 echo "RESULT app_watchdog_integration PASS"
