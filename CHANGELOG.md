@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.19.1](https://github.com/acseven/wibox-media/compare/v0.19.0...v0.19.1) (2026-12-02)
+
+
+### Bug Fixes
+
+* **build:** build device code without unaligned memory access ([aaf8da9](https://github.com/acseven/wibox-media/commit/aaf8da91ba00b6e53b20bf63d27ec93714ec3856))
+* **build:** build device code without unaligned memory access ([a968732](https://github.com/acseven/wibox-media/commit/a9687327ea67dbe629ded79e1113111c20461dda))
+
 ## [0.19.0](https://github.com/acseven/wibox-media/compare/v0.18.1...v0.19.0) (2026-12-02)
 
 
