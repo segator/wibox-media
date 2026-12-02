@@ -25,6 +25,12 @@ typedef struct {
     int secondary_max_ms;
     int hangup_on_unlock;
     char outgoing_target[256];
+    char allowed_peers[256];
+    int incoming_enabled;
+    int requires_ring_ms;
+    int block_after_hangup_ms;
+    int door_hangup_delay_ms;
+    int sim_ding_opens_panel;
 } harness_state_t;
 
 static void on_secondary_enabled(int enabled, void* user_data) {
@@ -46,6 +52,58 @@ static void on_hangup_on_unlock(int enabled, void* user_data) {
     state->hangup_on_unlock = enabled;
     mqtt_publish_hangup_on_door_unlock(enabled);
     printf("CALLBACK hangup_on_door_unlock=%d\n", enabled);
+}
+
+static void on_allowed_peers(const char* peers, void* user_data) {
+    harness_state_t* state = (harness_state_t*)user_data;
+    snprintf(state->allowed_peers, sizeof(state->allowed_peers), "%s", peers ? peers : "");
+    mqtt_publish_sip_allowed_peers(state->allowed_peers);
+    printf("CALLBACK sip_allowed_peers=%s\n", state->allowed_peers);
+}
+
+static void on_incoming_enabled(int enabled, void* user_data) {
+    harness_state_t* state = (harness_state_t*)user_data;
+    state->incoming_enabled = enabled;
+    mqtt_publish_sip_incoming_calls_enabled(enabled);
+    printf("CALLBACK sip_incoming_calls_enabled=%d\n", enabled);
+}
+
+static void on_requires_ring(int value, void* user_data) {
+    harness_state_t* state = (harness_state_t*)user_data;
+    state->requires_ring_ms = value;
+    mqtt_publish_sip_incoming_requires_ring_ms(value);
+    printf("CALLBACK sip_incoming_requires_ring_ms=%d\n", value);
+}
+
+static void on_block_after_hangup(int value, void* user_data) {
+    harness_state_t* state = (harness_state_t*)user_data;
+    state->block_after_hangup_ms = value;
+    mqtt_publish_sip_incoming_block_after_hangup_ms(value);
+    printf("CALLBACK sip_incoming_block_after_hangup_ms=%d\n", value);
+}
+
+static void on_door_hangup_delay(int value, void* user_data) {
+    harness_state_t* state = (harness_state_t*)user_data;
+    state->door_hangup_delay_ms = value;
+    mqtt_publish_hangup_on_door_unlock_delay_ms(value);
+    printf("CALLBACK hangup_on_door_unlock_delay_ms=%d\n", value);
+}
+
+static void on_sim_ding_opens_panel(int enabled, void* user_data) {
+    harness_state_t* state = (harness_state_t*)user_data;
+    state->sim_ding_opens_panel = enabled;
+    mqtt_publish_developer_simulated_ding_opens_panel(enabled);
+    printf("CALLBACK developer_simulated_ding_opens_panel=%d\n", enabled);
+}
+
+static int settings_ok(const harness_state_t* state) {
+    return state->hangup_on_unlock == 0 &&
+           strcmp(state->allowed_peers, "198.51.100.13") == 0 &&
+           state->incoming_enabled == 0 &&
+           state->requires_ring_ms == 90000 &&
+           state->block_after_hangup_ms == 10000 &&
+           state->door_hangup_delay_ms == 5000 &&
+           state->sim_ding_opens_panel == 1;
 }
 
 static void on_request_secondary_camera(int duration_ms, void* user_data) {
@@ -162,10 +220,15 @@ int main(void) {
     state.ring_snapshot_delay = -1;
     state.call_forward_value = -1;
     state.sip_outgoing_enabled = -1;
+    state.hangup_on_unlock = -1;
+    state.incoming_enabled = -1;
+    state.requires_ring_ms = -1;
+    state.block_after_hangup_ms = -1;
+    state.door_hangup_delay_ms = -1;
+    state.sim_ding_opens_panel = -1;
     state.secondary_last_ms = -1;
     state.secondary_enabled = -1;
     state.secondary_max_ms = -1;
-    state.hangup_on_unlock = -1;
 
     config_init_defaults(&config);
     if (config.audio_input_gain_percent != 35 ||
@@ -202,10 +265,16 @@ int main(void) {
     callbacks.set_outgoing_call_timeout = on_call_timeout;
     callbacks.set_ring_snapshot_delay = on_ring_snapshot_delay;
     callbacks.set_call_forward_enabled = on_call_forward_enabled;
+    callbacks.set_hangup_on_door_unlock = on_hangup_on_unlock;
+    callbacks.set_sip_allowed_peers = on_allowed_peers;
+    callbacks.set_sip_incoming_calls_enabled = on_incoming_enabled;
+    callbacks.set_sip_incoming_requires_ring_ms = on_requires_ring;
+    callbacks.set_sip_incoming_block_after_hangup_ms = on_block_after_hangup;
+    callbacks.set_hangup_on_door_unlock_delay_ms = on_door_hangup_delay;
+    callbacks.set_developer_simulated_ding_opens_panel = on_sim_ding_opens_panel;
     callbacks.request_secondary_camera = on_request_secondary_camera;
     callbacks.set_video_secondary_enabled = on_secondary_enabled;
     callbacks.set_video_secondary_max_ms = on_secondary_max_ms;
-    callbacks.set_hangup_on_door_unlock = on_hangup_on_unlock;
 
     if (mqtt_init(&config, "127.0.0.1", &callbacks, &state) != 0) {
         return 2;
@@ -226,6 +295,7 @@ int main(void) {
                            state.simulate_ding_count != 1 ||
                            state.simulate_handset_count != 1 ||
                            state.sip_outgoing_enabled != 0 ||
+                           !settings_ok(&state) ||
                            state.secondary_count != 2 ||
                            state.secondary_enabled != 0 ||
                            state.secondary_max_ms != 7000 ||
@@ -291,6 +361,10 @@ int main(void) {
     mqtt_publish_video_active(0);
     mqtt_publish_media_state("idle");
     mqtt_stop();
+    printf("SETTINGS hangup_on_unlock=%d peers=%s incoming=%d requires_ring=%d block=%d delay=%d sim_opens=%d\n",
+           state.hangup_on_unlock, state.allowed_peers, state.incoming_enabled,
+           state.requires_ring_ms, state.block_after_hangup_ms,
+           state.door_hangup_delay_ms, state.sim_ding_opens_panel);
     printf("RESULT secondary=%d secondary_last_ms=%d secondary_enabled=%d "
            "secondary_max_ms=%d hangup_on_unlock=%d\n",
            state.secondary_count, state.secondary_last_ms,
@@ -306,6 +380,7 @@ int main(void) {
             state.call_timeout == 45 && state.ring_snapshot_delay == 1500 &&
             state.call_forward_value == 0 && state.reboot_count == 1 &&
             state.simulate_ding_count == 1 && state.simulate_handset_count == 1 &&
+            state.sip_outgoing_enabled == 0 && settings_ok(&state) &&
             state.sip_outgoing_enabled == 0 &&
             state.secondary_count == 2 && state.secondary_last_ms == 2500 &&
             state.secondary_enabled == 0 && state.secondary_max_ms == 7000 &&

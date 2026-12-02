@@ -20,6 +20,7 @@
 #include <sys/stat.h>        // For mkfifo()
 #include <sys/time.h>        // For gettimeofday()
 #include <ctype.h>           // Character classification
+#include <poll.h>            // Audio RX socket wait
 
 #include "sip_calling.h"     // Our unified SIP calling module
 #include "intercom.h"        // Our communication with the intercom
@@ -34,6 +35,8 @@
 #include "call_session.h"    // Correlated call lifecycle telemetry
 #include "runtime_config.h"  // Runtime value validation and normalization
 #include "uart_protocol.h"   // Fermax UART frame definitions and parsing
+#include "sip_acl.h"         // SIP peer allow-list
+#include "keyframe_request.h" // RTCP PLI/FIR and SIP INFO keyframe requests
 
 #define THIS_FILE "wibox-media-daemon"
 #define CONFIG_FILE "/mnt/mtd/sip_media.conf"
@@ -59,11 +62,26 @@
 #define DTMF_EVENT_STAR  10
 #define DTMF_EVENT_HASH  11
 
+#define AUDIO_RX_POLL_TIMEOUT_MS 20
+#define VIDEO_KEYFRAME_MIN_INTERVAL_MS 500ULL
+#define VIDEO_RTCP_MAX_PACKETS_PER_POLL 16
+
 // Global variables
 static pjsip_endpoint *sip_endpt;     // Main SIP endpoint
 static pj_pool_t *pool;               // Memory pool for PJSIP
 static pj_bool_t quit_flag = PJ_FALSE; // Application shutdown flag
 static int rtp_socket = -1;           // UDP socket for audio (RTP)
+static int video_rtcp_socket = -1;    // UDP socket for video RTCP feedback
+static unsigned long long last_video_keyframe_request_ms = 0;
+static unsigned long sip_acl_denied_count = 0;
+static int sip_acl_auto_warned = 0;
+// Ring bookkeeping shared by the ring timeout, SIP failure handling and the
+// incoming-call guards. Times are now_ms() values; 0 means "never".
+static pthread_mutex_t ring_state_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int ring_in_progress = 0;
+static unsigned long long last_ring_ms = 0;
+static unsigned long long last_local_hangup_ms = 0;
+static unsigned int door_hangup_generation = 0;
 static pj_thread_t *audio_input_thread;   // Thread handle for AI -> RTP
 static pj_thread_t *audio_output_thread;  // Thread handle for RTP -> AO
 static pthread_mutex_t audio_lifecycle_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -301,6 +319,12 @@ static int attach_video_worker_rtp(const char* remote_ip, int remote_video_port,
 static int clear_video_worker_rtp(void);
 static int clear_video_worker_rtsp(void);
 static int force_video_worker_idr(const char* reason);
+static int request_video_keyframe(const char* reason);
+static int setup_video_rtcp_socket(void);
+static void handle_video_rtcp_packet(const unsigned char* packet, size_t len,
+                                     const struct sockaddr_in* from);
+static void poll_video_rtcp(void);
+static int sip_source_allowed(pjsip_rx_data *rdata, const char* kind);
 static void populate_video_encoder_tuning(video_encoder_tuning_t* tuning);
 static void release_sip_video_or_stop(const char* reason);
 static void close_video_control_fd(void);
@@ -339,6 +363,19 @@ static void mqtt_set_outgoing_call_timeout_callback(int timeout_seconds, void* u
 static void mqtt_set_ring_snapshot_delay_callback(int delay_ms, void* user_data);
 static void mqtt_set_call_forward_enabled_callback(int enabled, void* user_data);
 static void mqtt_set_rtsp_enabled_callback(int enabled, void* user_data);
+static void mqtt_set_sip_allowed_peers_callback(const char* peers, void* user_data);
+static void mqtt_set_sip_incoming_calls_enabled_callback(int enabled, void* user_data);
+static void mqtt_set_sip_incoming_requires_ring_ms_callback(int value, void* user_data);
+static void mqtt_set_sip_incoming_block_after_hangup_ms_callback(int value, void* user_data);
+static void mqtt_set_hangup_on_door_unlock_delay_ms_callback(int value, void* user_data);
+static void mqtt_set_developer_simulated_ding_opens_panel_callback(int enabled, void* user_data);
+static void warn_if_sip_acl_blocks_all(const char* context);
+static void note_panel_ring(void);
+static void consume_ring(const char* reason);
+static int get_ring_in_progress(void);
+static void note_local_hangup(const char* reason);
+static const char* incoming_invite_rejection(unsigned long long now);
+static void schedule_door_unlock_hangup(int delay_ms);
 static void invalidate_ringing_timeout(const char* reason);
 static void schedule_ringing_timeout(int timeout_seconds);
 static void* ringing_timeout_thread_func(void* arg);
@@ -678,6 +715,12 @@ static pj_bool_t handle_sip_info_dtmf(pjsip_rx_data *rdata) {
     body_len = (int)rdata->msg_info.msg->body->len;
     PJ_LOG(3,(THIS_FILE, "SIP INFO body:\n%.*s", body_len, body));
 
+    if (keyframe_request_sip_info(body, (size_t)body_len)) {
+        request_video_keyframe("sip-info-picture-fast-update");
+        pjsip_endpt_respond_stateless(sip_endpt, rdata, 200, NULL, NULL, NULL);
+        return PJ_TRUE;
+    }
+
     for (i = 0; i < body_len; i++) {
         if (body[i] == '#' || body[i] == '*') {
             digit = body[i];
@@ -777,6 +820,9 @@ static void on_call_state_change(sip_call_state_t old_state, sip_call_state_t ne
     // Handle call establishment (both incoming and outgoing)
     if (new_state == SIP_CALL_STATE_ESTABLISHED && old_state != SIP_CALL_STATE_ESTABLISHED) {
         invalidate_ringing_timeout("sip-established");
+        pthread_mutex_lock(&ring_state_mutex);
+        ring_in_progress = 0;  // answered; last_ring_ms stays for the guard window
+        pthread_mutex_unlock(&ring_state_mutex);
         if (simulated_ding_panel_context_active) {
             PJ_LOG(3,(THIS_FILE, "Call established - simulated DING panel context already active"));
         } else if (get_call_active_status()) {
@@ -837,12 +883,24 @@ static void on_call_state_change(sip_call_state_t old_state, sip_call_state_t ne
         release_sip_video_or_stop("non-established-call-ended");
         stop_audio_session();
         mqtt_publish_sip_call_active(0);
-        mqtt_publish_ringing(0);
-        mqtt_publish_media_state("idle");
-        call_trace_record(new_state == SIP_CALL_STATE_FAILED ? "sip_failed" : "sip_cancelled",
-                          "idle", "sip", "sip-non-established-ended", 1);
+        if (get_ring_in_progress()) {
+            /*
+             * A failed/rejected SIP leg (e.g. 404 from the target) does not
+             * end the doorbell ring: it lasts until the handset answers, a
+             * call is established, the panel hangs up or the ring times out.
+             */
+            PJ_LOG(3,(THIS_FILE, "SIP leg ended before answer - panel ring continues"));
+            mqtt_publish_media_state("ringing");
+            call_trace_record("sip_failed", "ringing", "none",
+                              "sip-leg-ended-ring-continues", 0);
+        } else {
+            mqtt_publish_ringing(0);
+            mqtt_publish_media_state("idle");
+            call_trace_record(new_state == SIP_CALL_STATE_FAILED ? "sip_failed" : "sip_cancelled",
+                              "idle", "sip", "sip-non-established-ended", 1);
+            prometheus_set_ringing(0);
+        }
         prometheus_set_sip_call_active(0);
-        prometheus_set_ringing(0);
     }
 }
 
@@ -973,6 +1031,100 @@ static int force_video_worker_idr(const char* reason) {
                   reason ? reason : "unknown"));
     }
     return ret;
+}
+
+/*
+ * Peer keyframe requests (RTCP PLI/FIR, SIP INFO picture_fast_update) reuse
+ * the worker FORCE_IDR control. Rate-limit them so a lossy peer cannot turn
+ * every frame into an IDR.
+ */
+static int request_video_keyframe(const char* reason) {
+    unsigned long long now = now_ms();
+
+    if (video_bridge_pid <= 0 || video_bridge_control_fd < 0) {
+        return -1;
+    }
+    if (last_video_keyframe_request_ms != 0 &&
+        now - last_video_keyframe_request_ms < VIDEO_KEYFRAME_MIN_INTERVAL_MS) {
+        PJ_LOG(4,(THIS_FILE, "Keyframe request (%s) rate-limited",
+                  reason ? reason : "unknown"));
+        return 0;
+    }
+    last_video_keyframe_request_ms = now;
+    return force_video_worker_idr(reason) == 0 ? 1 : -1;
+}
+
+static int setup_video_rtcp_socket(void) {
+    struct sockaddr_in local_addr;
+    int rtcp_port = app_config.video_rtp_port + 1;
+    int sock;
+    int reuse = 1;
+    int flags;
+
+    if (app_config.video_rtp_port <= 0 || rtcp_port > 65535) {
+        return -1;
+    }
+    sock = socket(AF_INET, SOCK_DGRAM, 0);
+    if (sock < 0) {
+        printf("Warning: failed to create video RTCP socket: %s\n", strerror(errno));
+        return -1;
+    }
+    setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    flags = fcntl(sock, F_GETFL, 0);
+    if (flags >= 0) {
+        fcntl(sock, F_SETFL, flags | O_NONBLOCK);
+    }
+    memset(&local_addr, 0, sizeof(local_addr));
+    local_addr.sin_family = AF_INET;
+    local_addr.sin_addr.s_addr = INADDR_ANY;
+    local_addr.sin_port = htons((uint16_t)rtcp_port);
+    if (bind(sock, (struct sockaddr*)&local_addr, sizeof(local_addr)) < 0) {
+        printf("Warning: failed to bind video RTCP port %d: %s\n",
+               rtcp_port, strerror(errno));
+        close(sock);
+        return -1;
+    }
+    printf("Video RTCP feedback socket bound to port %d\n", rtcp_port);
+    return sock;
+}
+
+static void handle_video_rtcp_packet(const unsigned char* packet, size_t len,
+                                     const struct sockaddr_in* from) {
+    const sip_call_session_t *session;
+    struct in_addr remote_addr;
+
+    if (!packet || !from || !video_bridge_has_sip_rtp) {
+        return;
+    }
+    session = sip_calling_get_session();
+    if (!session || inet_pton(AF_INET, session->remote_ip, &remote_addr) != 1 ||
+        remote_addr.s_addr != from->sin_addr.s_addr) {
+        PJ_LOG(4,(THIS_FILE, "Ignoring video RTCP from non-call peer %s",
+                  inet_ntoa(from->sin_addr)));
+        return;
+    }
+    if (keyframe_request_rtcp(packet, len)) {
+        request_video_keyframe("rtcp-pli-fir");
+    }
+}
+
+static void poll_video_rtcp(void) {
+    unsigned char packet[1500];
+    int count;
+
+    if (video_rtcp_socket < 0) {
+        return;
+    }
+    for (count = 0; count < VIDEO_RTCP_MAX_PACKETS_PER_POLL; count++) {
+        struct sockaddr_in from;
+        socklen_t from_len = sizeof(from);
+        ssize_t len = recvfrom(video_rtcp_socket, packet, sizeof(packet),
+                               MSG_DONTWAIT, (struct sockaddr*)&from, &from_len);
+        if (len <= 0) {
+            return;
+        }
+        handle_video_rtcp_packet(packet, (size_t)len, &from);
+    }
 }
 
 static void start_video_session(const char* remote_ip, int remote_video_port) {
@@ -1318,6 +1470,139 @@ static void on_rtsp_client_count_change(int video_clients, int audio_clients, vo
     }
 }
 
+static void note_panel_ring(void) {
+    pthread_mutex_lock(&ring_state_mutex);
+    ring_in_progress = 1;
+    last_ring_ms = now_ms();
+    pthread_mutex_unlock(&ring_state_mutex);
+}
+
+// The visitor interaction is over (answered, hung up, timed out): stop
+// treating the ring as pending and, for the incoming guard, as recent.
+static void consume_ring(const char* reason) {
+    pthread_mutex_lock(&ring_state_mutex);
+    ring_in_progress = 0;
+    last_ring_ms = 0;
+    pthread_mutex_unlock(&ring_state_mutex);
+    PJ_LOG(4,(THIS_FILE, "Ring consumed reason=%s", reason ? reason : "unknown"));
+}
+
+static int get_ring_in_progress(void) {
+    int active;
+
+    pthread_mutex_lock(&ring_state_mutex);
+    active = ring_in_progress;
+    pthread_mutex_unlock(&ring_state_mutex);
+    return active;
+}
+
+// The WiBox ended a SIP call itself (door unlock, panel hang-up or handset).
+static void note_local_hangup(const char* reason) {
+    pthread_mutex_lock(&ring_state_mutex);
+    last_local_hangup_ms = now_ms();
+    ring_in_progress = 0;
+    last_ring_ms = 0;
+    pthread_mutex_unlock(&ring_state_mutex);
+    PJ_LOG(3,(THIS_FILE, "Local SIP hang-up recorded reason=%s", reason ? reason : "unknown"));
+}
+
+/*
+ * Answering an incoming INVITE sends START_CALL, which occupies the shared
+ * building line. These optional guards refuse new incoming calls that are
+ * not related to a recent panel ring, or that immediately follow a hang-up
+ * initiated by the WiBox (clients such as HomeKit re-dial within ms).
+ * Returns NULL when the INVITE may proceed.
+ */
+static const char* incoming_invite_rejection(unsigned long long now) {
+    unsigned long long ring_at;
+    unsigned long long hangup_at;
+    const char* reason = NULL;
+
+    pthread_mutex_lock(&ring_state_mutex);
+    ring_at = last_ring_ms;
+    hangup_at = last_local_hangup_ms;
+    pthread_mutex_unlock(&ring_state_mutex);
+
+    if (app_config.sip_incoming_block_after_hangup_ms > 0 && hangup_at != 0 &&
+        now >= hangup_at &&
+        now - hangup_at < (unsigned long long)app_config.sip_incoming_block_after_hangup_ms) {
+        reason = "recent-local-hangup";
+    } else if (app_config.sip_incoming_requires_ring_ms > 0 &&
+               (ring_at == 0 || now < ring_at ||
+                now - ring_at > (unsigned long long)app_config.sip_incoming_requires_ring_ms)) {
+        reason = "no-recent-ring";
+    }
+    return reason;
+}
+
+typedef struct {
+    unsigned int generation;
+    int delay_ms;
+    char call_id[128];
+} door_hangup_request_t;
+
+static void* door_unlock_hangup_thread_func(void* arg) {
+    door_hangup_request_t request;
+    const sip_call_session_t* session;
+    int is_current;
+
+    if (!arg) {
+        return NULL;
+    }
+    request = *(door_hangup_request_t*)arg;
+    free(arg);
+
+    usleep((useconds_t)request.delay_ms * 1000U);
+
+    pthread_mutex_lock(&ring_state_mutex);
+    is_current = request.generation == door_hangup_generation;
+    pthread_mutex_unlock(&ring_state_mutex);
+    if (!is_current || !ensure_pj_thread_registered("door_hangup")) {
+        return NULL;
+    }
+    session = sip_calling_get_session();
+    if (!session || strcmp(session->call_id_buf, request.call_id) != 0) {
+        PJ_LOG(3,(THIS_FILE, "Delayed door-unlock hang-up skipped: call already ended"));
+        return NULL;
+    }
+    PJ_LOG(3,(THIS_FILE, "Door opened %d ms ago - terminating active SIP call",
+              request.delay_ms));
+    note_local_hangup("door-unlock-delayed");
+    if (sip_calling_terminate_call() != PJ_SUCCESS) {
+        PJ_LOG(2,(THIS_FILE, "Failed to terminate SIP call after door unlock"));
+    }
+    return NULL;
+}
+
+// Keep the call (and the visitor's video) for delay_ms after the unlock.
+static void schedule_door_unlock_hangup(int delay_ms) {
+    const sip_call_session_t* session = sip_calling_get_session();
+    door_hangup_request_t* request;
+    pthread_t thread;
+
+    if (!session) {
+        return;
+    }
+    request = calloc(1, sizeof(*request));
+    if (!request) {
+        return;
+    }
+    snprintf(request->call_id, sizeof(request->call_id), "%s", session->call_id_buf);
+    request->delay_ms = delay_ms;
+    pthread_mutex_lock(&ring_state_mutex);
+    request->generation = ++door_hangup_generation;
+    pthread_mutex_unlock(&ring_state_mutex);
+    if (pthread_create(&thread, NULL, door_unlock_hangup_thread_func, request) != 0) {
+        PJ_LOG(2,(THIS_FILE, "Delayed hang-up thread failed; hanging up now"));
+        free(request);
+        note_local_hangup("door-unlock");
+        sip_calling_terminate_call();
+        return;
+    }
+    pthread_detach(thread);
+    PJ_LOG(3,(THIS_FILE, "Door opened - SIP call will be terminated in %d ms", delay_ms));
+}
+
 static void unlock_door(const char* source) {
     printf("Unlocking door from %s\n", source ? source : "unknown");
     if (intercom_send_command(INTERCOM_CMD_UNLOCK_DOOR) == 0) {
@@ -1335,8 +1620,13 @@ static void unlock_door(const char* source) {
          */
         if (app_config.hangup_on_door_unlock && source &&
             strcmp(source, "mqtt") == 0 && sip_calling_is_call_active()) {
+            if (app_config.hangup_on_door_unlock_delay_ms > 0) {
+                schedule_door_unlock_hangup(app_config.hangup_on_door_unlock_delay_ms);
+                return;
+            }
             PJ_LOG(3, (THIS_FILE,
                        "Door opened - terminating active SIP call"));
+            note_local_hangup("door-unlock");
             if (sip_calling_terminate_call() != PJ_SUCCESS) {
                 PJ_LOG(2, (THIS_FILE,
                            "Failed to terminate SIP call after door unlock"));
@@ -2036,7 +2326,15 @@ static void* ringing_timeout_thread_func(void* arg) {
     is_current = request.generation == ringing_timeout_generation;
     pthread_mutex_unlock(&ringing_timeout_mutex);
 
-    if (!is_current || sip_calling_is_call_active()) {
+    if (!is_current) {
+        return NULL;
+    }
+    // The ring is over; a SIP attempt still in progress publishes idle itself
+    // when it ends (it no longer sees a pending ring).
+    pthread_mutex_lock(&ring_state_mutex);
+    ring_in_progress = 0;
+    pthread_mutex_unlock(&ring_state_mutex);
+    if (sip_calling_is_call_active()) {
         return NULL;
     }
 
@@ -2103,6 +2401,7 @@ static void mqtt_set_sip_outgoing_call_enabled_callback(int enabled, void* user_
     printf("MQTT sip_outgoing_call_enabled set to %d\n",
            app_config.sip_outgoing_call_enabled);
     mqtt_publish_sip_outgoing_call_enabled(app_config.sip_outgoing_call_enabled);
+    warn_if_sip_acl_blocks_all("sip_outgoing_call_enabled changed");
 }
 
 static void mqtt_set_hangup_on_door_unlock_callback(int enabled, void* user_data) {
@@ -2173,6 +2472,93 @@ static void mqtt_set_call_forward_enabled_callback(int enabled, void* user_data)
     } else {
         printf("Failed to set call_forward_enabled to %d\n", enabled ? 1 : 0);
     }
+}
+
+static void warn_if_sip_acl_blocks_all(const char* context) {
+    if (sip_acl_auto_only_disabled(app_config.sip_allowed_peers,
+                                   app_config.sip_outgoing_call_enabled) ==
+        SIP_ACL_AUTO_DISABLED) {
+        printf("Warning (%s): sip_allowed_peers='%s' but outgoing SIP calls are disabled, "
+               "so 'auto' matches no host and every incoming SIP call is rejected. "
+               "Set 'SIP Allowed Peers' in Home Assistant to the host that calls the "
+               "WiBox (e.g. the talk-back server).\n",
+               context ? context : "config",
+               app_config.sip_allowed_peers[0] ? app_config.sip_allowed_peers : "auto");
+    }
+}
+
+static void mqtt_set_sip_allowed_peers_callback(const char* peers, void* user_data) {
+    char value[sizeof(app_config.sip_allowed_peers)];
+    size_t len;
+    (void)user_data;
+
+    len = peers ? strlen(peers) : 0;
+    while (len > 0 && isspace((unsigned char)peers[len - 1])) len--;
+    while (len > 0 && isspace((unsigned char)*peers)) { peers++; len--; }
+    if (len >= sizeof(value)) {
+        printf("MQTT sip_allowed_peers rejected: too long\n");
+        mqtt_publish_sip_allowed_peers(app_config.sip_allowed_peers);
+        return;
+    }
+    if (len == 0) {
+        snprintf(value, sizeof(value), "auto");
+    } else {
+        memcpy(value, peers, len);
+        value[len] = '\0';
+    }
+    if (sip_acl_validate(value) != 0) {
+        printf("MQTT sip_allowed_peers rejected: invalid entry in '%s'\n", value);
+        mqtt_publish_sip_allowed_peers(app_config.sip_allowed_peers);
+        return;
+    }
+    snprintf(app_config.sip_allowed_peers, sizeof(app_config.sip_allowed_peers), "%s", value);
+    sip_acl_auto_warned = 0;
+    printf("MQTT sip_allowed_peers set to %s\n", app_config.sip_allowed_peers);
+    mqtt_publish_sip_allowed_peers(app_config.sip_allowed_peers);
+    warn_if_sip_acl_blocks_all("sip_allowed_peers changed");
+}
+
+static void mqtt_set_sip_incoming_calls_enabled_callback(int enabled, void* user_data) {
+    (void)user_data;
+    app_config.sip_incoming_calls_enabled = enabled ? 1 : 0;
+    sip_calling_set_incoming_calls_enabled(app_config.sip_incoming_calls_enabled);
+    printf("MQTT sip_incoming_calls_enabled set to %d\n", app_config.sip_incoming_calls_enabled);
+    mqtt_publish_sip_incoming_calls_enabled(app_config.sip_incoming_calls_enabled);
+}
+
+static void mqtt_set_sip_incoming_requires_ring_ms_callback(int value, void* user_data) {
+    (void)user_data;
+    app_config.sip_incoming_requires_ring_ms = clamp_sip_incoming_requires_ring_ms(value);
+    printf("MQTT sip_incoming_requires_ring_ms set to %d\n",
+           app_config.sip_incoming_requires_ring_ms);
+    mqtt_publish_sip_incoming_requires_ring_ms(app_config.sip_incoming_requires_ring_ms);
+}
+
+static void mqtt_set_sip_incoming_block_after_hangup_ms_callback(int value, void* user_data) {
+    (void)user_data;
+    app_config.sip_incoming_block_after_hangup_ms =
+        clamp_sip_incoming_block_after_hangup_ms(value);
+    printf("MQTT sip_incoming_block_after_hangup_ms set to %d\n",
+           app_config.sip_incoming_block_after_hangup_ms);
+    mqtt_publish_sip_incoming_block_after_hangup_ms(
+        app_config.sip_incoming_block_after_hangup_ms);
+}
+
+static void mqtt_set_hangup_on_door_unlock_delay_ms_callback(int value, void* user_data) {
+    (void)user_data;
+    app_config.hangup_on_door_unlock_delay_ms = clamp_hangup_on_door_unlock_delay_ms(value);
+    printf("MQTT hangup_on_door_unlock_delay_ms set to %d\n",
+           app_config.hangup_on_door_unlock_delay_ms);
+    mqtt_publish_hangup_on_door_unlock_delay_ms(app_config.hangup_on_door_unlock_delay_ms);
+}
+
+static void mqtt_set_developer_simulated_ding_opens_panel_callback(int enabled, void* user_data) {
+    (void)user_data;
+    app_config.developer_simulated_ding_opens_panel = enabled ? 1 : 0;
+    printf("MQTT developer_simulated_ding_opens_panel set to %d\n",
+           app_config.developer_simulated_ding_opens_panel);
+    mqtt_publish_developer_simulated_ding_opens_panel(
+        app_config.developer_simulated_ding_opens_panel);
 }
 
 static void mqtt_set_rtsp_enabled_callback(int enabled, void* user_data) {
@@ -2267,6 +2653,18 @@ static void handle_video_test_control(const char* message) {
 static void handle_simulated_ding_trigger(void) {
     int start_result;
 
+    /*
+     * START_CALL occupies the shared building line (the panel camera turns
+     * on and other flats cannot use it), so by default a developer DING only
+     * runs the ring path. Set developer_simulated_ding_opens_panel=1 to also
+     * open the panel context, e.g. to test audio on a bench.
+     */
+    if (!app_config.developer_simulated_ding_opens_panel) {
+        PJ_LOG(3,(THIS_FILE, "Simulated DING - ring path only (panel line not opened)"));
+        handle_ding_trigger("developer_simulation");
+        return;
+    }
+
     PJ_LOG(3,(THIS_FILE, "Simulated DING - opening panel context before native ring path"));
     mute_audio_input_for_ms(app_config.audio_line_mute_ms, "simulated-ding-start");
     start_result = ensure_intercom_call_open("simulated-ding");
@@ -2296,6 +2694,7 @@ static void handle_ding_trigger(const char* source) {
         return;
     }
 
+    note_panel_ring();
     mqtt_publish_ringing(1);
     mqtt_publish_media_state("ringing");
     trace_started = call_trace_start(source, "ringing", "ringing", "none",
@@ -2486,6 +2885,7 @@ static void terminate_call_from_serial(const char* reason) {
     }
 
     PJ_LOG(3,(THIS_FILE, "Serial %s received - terminating SIP call", reason));
+    note_local_hangup(reason);
     sip_calling_terminate_call();
 }
 
@@ -2542,6 +2942,7 @@ static void handle_uart_frame(const unsigned char frame[4]) {
         report_alarm_event(2);
         record_intercom_close(def->name);
         invalidate_ringing_timeout(def->name);
+        consume_ring(def->name);
         clear_intercom_call_state(def->name);
         mqtt_publish_ringing(0);
         mqtt_publish_media_state("idle");
@@ -2554,6 +2955,7 @@ static void handle_uart_frame(const unsigned char frame[4]) {
         report_alarm_event(3);
         PJ_LOG(3,(THIS_FILE, "Physical handset answered - ending remote ringing state"));
         invalidate_ringing_timeout(def->name);
+        consume_ring(def->name);
         clear_intercom_call_state(def->name);
         mqtt_publish_ringing(0);
         mqtt_publish_media_state("idle");
@@ -2939,6 +3341,14 @@ static void* audio_input_handler(void* arg) {
     return NULL;
 }
 
+// Incoming SIP RTP is accepted only from the negotiated remote address (the
+// same address the daemon sends audio to). The port is not enforced because
+// NAT and some PBX setups use a different source port than the SDP port.
+static int rtp_source_matches_target(const struct sockaddr_in* from,
+                                     const struct sockaddr_in* target) {
+    return from && target && from->sin_addr.s_addr == target->sin_addr.s_addr;
+}
+
 // Separate AO thread (network to speaker)
 static void* audio_output_handler(void* arg) {
     (void)arg;
@@ -2947,6 +3357,7 @@ static void* audio_output_handler(void* arg) {
     int logged_packets = 0;
     int packets_received = 0;
     int payload_bytes_played = 0;
+    unsigned long packets_rejected = 0;
 
     // Allocate buffer based on configuration
     rtp_packet = malloc(app_config.audio_buffer_size + 12);
@@ -2960,18 +3371,52 @@ static void* audio_output_handler(void* arg) {
     while (get_audio_engine_running() && !quit_flag) {
         // === RTP → AO (Network to speaker) ===
         struct sockaddr_in from_addr;
+        struct sockaddr_in sip_target;
         socklen_t from_len = sizeof(from_addr);
-        int sip_active = get_audio_sip_rtp_active();
+        struct pollfd pfd;
+        int ready;
+
+        // Sleep in poll() until a packet arrives instead of spinning on
+        // recvfrom(MSG_DONTWAIT); the timeout bounds shutdown latency.
+        pfd.fd = rtp_socket;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        ready = poll(&pfd, 1, AUDIO_RX_POLL_TIMEOUT_MS);
+        if (ready < 0) {
+            if (errno != EINTR) {
+                usleep(10000);
+            }
+            continue;
+        }
+        if (ready == 0) {
+            continue;
+        }
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            // Socket is being recreated by the input thread; back off briefly.
+            usleep(10000);
+            continue;
+        }
 
         bytes_read = recvfrom(rtp_socket, rtp_packet, app_config.audio_buffer_size + 12, MSG_DONTWAIT,
                              (struct sockaddr*)&from_addr, &from_len);
-
-        if (bytes_read > 12) {
-            unsigned char payload_type = rtp_packet[1] & 0x7F;
-            if (!sip_active) {
-                usleep(10000);
-                continue;
+        if (bytes_read <= 12) {
+            continue;
+        }
+        if (!get_audio_sip_target(&sip_target)) {
+            continue;  // No SIP call: drain and discard.
+        }
+        if (!rtp_source_matches_target(&from_addr, &sip_target)) {
+            packets_rejected++;
+            if (packets_rejected <= 5 || packets_rejected % 500 == 0) {
+                PJ_LOG(2,(THIS_FILE, "Dropping RTP from non-negotiated peer %s:%u (dropped=%lu)",
+                          inet_ntoa(from_addr.sin_addr), ntohs(from_addr.sin_port),
+                          packets_rejected));
             }
+            continue;
+        }
+
+        {
+            unsigned char payload_type = rtp_packet[1] & 0x7F;
             if (logged_packets < 40 || payload_type == current_dtmf_payload_type) {
                 PJ_LOG(3,(THIS_FILE, "Incoming RTP audio: pt=%u len=%d from=%s:%u dtmf_pt=%d",
                           payload_type, (int)bytes_read,
@@ -2979,25 +3424,23 @@ static void* audio_output_handler(void* arg) {
                           current_dtmf_payload_type));
                 logged_packets++;
             }
-            if (parse_rtp_dtmf_event(rtp_packet, bytes_read)) {
-                continue;
-            }
-
-            if (audio_hw_send_frame(rtp_packet + 12, (size_t)(bytes_read - 12)) < 0) {
-                PJ_LOG(2,(THIS_FILE, "Audio hardware output send failed"));
-            } else {
-                packets_received++;
-                payload_bytes_played += (int)(bytes_read - 12);
-            }
+        }
+        if (parse_rtp_dtmf_event(rtp_packet, bytes_read)) {
+            continue;
         }
 
-        usleep(sip_active ? 1000 : 10000);
+        if (audio_hw_send_frame(rtp_packet + 12, (size_t)(bytes_read - 12)) < 0) {
+            PJ_LOG(2,(THIS_FILE, "Audio hardware output send failed"));
+        } else {
+            packets_received++;
+            payload_bytes_played += (int)(bytes_read - 12);
+        }
     }
 
     free(rtp_packet);
 
-    PJ_LOG(3,(THIS_FILE, "Audio output thread stopped: packets=%d payload_bytes=%d",
-              packets_received, payload_bytes_played));
+    PJ_LOG(3,(THIS_FILE, "Audio output thread stopped: packets=%d payload_bytes=%d rejected=%lu",
+              packets_received, payload_bytes_played, packets_rejected));
     return NULL;
 }
 
@@ -3169,8 +3612,41 @@ static void stop_audio_session(void) {
 
 // Handle incoming SIP responses
 static pj_bool_t on_rx_response(pjsip_rx_data *rdata) {
+    if (!sip_source_allowed(rdata, "response")) {
+        return PJ_TRUE;  // Consume and ignore responses from unknown peers
+    }
     // Let unified SIP calling module handle it
     return sip_calling_handle_response(rdata);
+}
+
+// Check the SIP source address against sip_allowed_peers.
+static int sip_source_allowed(pjsip_rx_data *rdata, const char* kind) {
+    int auto_state = SIP_ACL_AUTO_UNUSED;
+    int allowed = sip_acl_peer_allowed(app_config.sip_allowed_peers,
+                                       app_config.outgoing_call_target,
+                                       app_config.sip_outgoing_call_enabled,
+                                       rdata->pkt_info.src_addr.ipv4.sin_addr.s_addr,
+                                       &auto_state);
+
+    if (auto_state == SIP_ACL_AUTO_UNRESOLVED && !sip_acl_auto_warned) {
+        sip_acl_auto_warned = 1;
+        PJ_LOG(2,(THIS_FILE, "sip_allowed_peers=auto but outgoing_call_target has no IPv4 host; "
+                  "accepting SIP from any peer. Set sip_allowed_peers explicitly."));
+    }
+    if (!allowed) {
+        sip_acl_denied_count++;
+        if (sip_acl_denied_count <= 10 || sip_acl_denied_count % 100 == 0) {
+            PJ_LOG(2,(THIS_FILE, "Rejected SIP %s from %s:%d (not in sip_allowed_peers, rejected=%lu)%s",
+                      kind ? kind : "message",
+                      pj_inet_ntoa(rdata->pkt_info.src_addr.ipv4.sin_addr),
+                      pj_ntohs(rdata->pkt_info.src_addr.ipv4.sin_port),
+                      sip_acl_denied_count,
+                      auto_state == SIP_ACL_AUTO_DISABLED ?
+                      " - 'auto' matches nothing while outgoing SIP is disabled; "
+                      "add this host to sip_allowed_peers" : ""));
+        }
+    }
+    return allowed;
 }
 
 // Handle incoming SIP requests
@@ -3192,8 +3668,29 @@ static pj_bool_t on_rx_request(pjsip_rx_data *rdata) {
     PJ_LOG(3,(THIS_FILE, "From IP: %s", pj_inet_ntoa(rdata->pkt_info.src_addr.ipv4.sin_addr)));
     PJ_LOG(3,(THIS_FILE, "Source Port: %d", pj_ntohs(rdata->pkt_info.src_addr.ipv4.sin_port)));
 
+    if (!sip_source_allowed(rdata, "request")) {
+        // Never answer ACK; reject everything else explicitly.
+        if (pjsip_method_cmp(method, pjsip_get_ack_method()) != 0) {
+            pjsip_endpt_respond_stateless(sip_endpt, rdata, 403, NULL, NULL, NULL);
+        }
+        PJ_LOG(3,(THIS_FILE, "=== END SIP REQUEST ==="));
+        return PJ_TRUE;
+    }
+
     if (pjsip_method_cmp(method, pjsip_get_invite_method()) == 0) {
         PJ_LOG(3,(THIS_FILE, "Processing INVITE request"));
+
+        if (!(sip_calling_is_call_active() &&
+              sip_calling_request_in_dialog(rdata, PJ_TRUE))) {
+            const char* rejection = incoming_invite_rejection(now_ms());
+            if (rejection) {
+                PJ_LOG(2,(THIS_FILE, "Incoming INVITE rejected (%s): building line not opened",
+                          rejection));
+                pjsip_endpt_respond_stateless(sip_endpt, rdata, 486, NULL, NULL, NULL);
+                PJ_LOG(3,(THIS_FILE, "=== END SIP REQUEST ==="));
+                return PJ_TRUE;
+            }
+        }
 
         // Use unified module to handle incoming INVITE
         pj_status_t status = sip_calling_handle_incoming_invite(rdata);
@@ -3223,7 +3720,15 @@ static pj_bool_t on_rx_request(pjsip_rx_data *rdata) {
     } else if (method->name.slen == 4 &&
                strncmp(method->name.ptr, "INFO", 4) == 0) {
         PJ_LOG(3,(THIS_FILE, "Processing INFO request"));
-        handle_sip_info_dtmf(rdata);
+        // DTMF and media-control INFO are only meaningful inside the
+        // established dialog; an out-of-dialog INFO must never unlock.
+        if (sip_calling_get_state() != SIP_CALL_STATE_ESTABLISHED ||
+            !sip_calling_request_in_dialog(rdata, PJ_TRUE)) {
+            PJ_LOG(2,(THIS_FILE, "Ignoring INFO outside the established dialog"));
+            pjsip_endpt_respond_stateless(sip_endpt, rdata, 481, NULL, NULL, NULL);
+        } else {
+            handle_sip_info_dtmf(rdata);
+        }
 
     } else {
         PJ_LOG(3,(THIS_FILE, "Unsupported method: %.*s", method->name.slen, method->name.ptr));
@@ -3261,6 +3766,12 @@ int main(int argc, char *argv[]) {
     }
 
     app_config.ring_snapshot_delay_ms = clamp_ring_snapshot_delay(app_config.ring_snapshot_delay_ms);
+    app_config.sip_incoming_requires_ring_ms =
+        clamp_sip_incoming_requires_ring_ms(app_config.sip_incoming_requires_ring_ms);
+    app_config.sip_incoming_block_after_hangup_ms =
+        clamp_sip_incoming_block_after_hangup_ms(app_config.sip_incoming_block_after_hangup_ms);
+    app_config.hangup_on_door_unlock_delay_ms =
+        clamp_hangup_on_door_unlock_delay_ms(app_config.hangup_on_door_unlock_delay_ms);
     app_config.video_recording_max_seconds = clamp_recording_max_seconds(app_config.video_recording_max_seconds);
     if (app_config.intercom_reopen_guard_ms < 0) {
         app_config.intercom_reopen_guard_ms = 0;
@@ -3307,6 +3818,16 @@ int main(int argc, char *argv[]) {
     mqtt_callbacks.set_ring_snapshot_delay = mqtt_set_ring_snapshot_delay_callback;
     mqtt_callbacks.set_call_forward_enabled = mqtt_set_call_forward_enabled_callback;
     mqtt_callbacks.set_rtsp_enabled = mqtt_set_rtsp_enabled_callback;
+    mqtt_callbacks.set_sip_allowed_peers = mqtt_set_sip_allowed_peers_callback;
+    mqtt_callbacks.set_sip_incoming_calls_enabled = mqtt_set_sip_incoming_calls_enabled_callback;
+    mqtt_callbacks.set_sip_incoming_requires_ring_ms =
+        mqtt_set_sip_incoming_requires_ring_ms_callback;
+    mqtt_callbacks.set_sip_incoming_block_after_hangup_ms =
+        mqtt_set_sip_incoming_block_after_hangup_ms_callback;
+    mqtt_callbacks.set_hangup_on_door_unlock_delay_ms =
+        mqtt_set_hangup_on_door_unlock_delay_ms_callback;
+    mqtt_callbacks.set_developer_simulated_ding_opens_panel =
+        mqtt_set_developer_simulated_ding_opens_panel_callback;
     mqtt_callbacks.request_secondary_camera = mqtt_request_secondary_camera_callback;
     mqtt_callbacks.set_video_secondary_enabled = mqtt_set_video_secondary_enabled_callback;
     mqtt_callbacks.set_video_secondary_max_ms = mqtt_set_video_secondary_max_ms_callback;
@@ -3327,6 +3848,13 @@ int main(int argc, char *argv[]) {
     if (rtp_socket < 0) {
         return 1;
     }
+    video_rtcp_socket = setup_video_rtcp_socket();
+
+    if (sip_acl_validate(app_config.sip_allowed_peers) != 0) {
+        printf("Warning: sip_allowed_peers contains invalid entries (ignored): %s\n",
+               app_config.sip_allowed_peers);
+    }
+    warn_if_sip_acl_blocks_all("startup");
 
     // Check intercom access
     if (intercom_init() < 0) {
@@ -3423,6 +3951,7 @@ int main(int argc, char *argv[]) {
 
     // Set unified SIP calling callbacks
     sip_calling_set_callbacks(on_call_state_change, on_audio_ready, NULL);
+    sip_calling_set_incoming_calls_enabled(app_config.sip_incoming_calls_enabled);
 
     // Start DING monitoring
     if (start_ding_monitoring() < 0) {
@@ -3447,6 +3976,9 @@ int main(int argc, char *argv[]) {
     printf("Outgoing SIP calls: %s, target: %s\n",
            app_config.sip_outgoing_call_enabled ? "enabled" : "disabled",
            app_config.outgoing_call_target);
+    printf("Incoming SIP calls: %s, allowed SIP peers: %s\n",
+           app_config.sip_incoming_calls_enabled ? "enabled" : "disabled",
+           app_config.sip_allowed_peers[0] ? app_config.sip_allowed_peers : "auto");
     printf("Send '%s' to %s to trigger outgoing call\n", app_config.ding_message, app_config.sip_listen_pipe);
 
     // Main event loop
@@ -3459,6 +3991,7 @@ int main(int argc, char *argv[]) {
 
         // Check for timeouts and other periodic tasks
         sip_calling_check_timeout();
+        poll_video_rtcp();
 
         // NAT keep-alive during active calls (every 20 seconds)
         time_t now = time(NULL);
@@ -3493,6 +4026,9 @@ int main(int argc, char *argv[]) {
 
     if (rtp_socket >= 0) {
         close(rtp_socket);
+    }
+    if (video_rtcp_socket >= 0) {
+        close(video_rtcp_socket);
     }
 
     intercom_cleanup();

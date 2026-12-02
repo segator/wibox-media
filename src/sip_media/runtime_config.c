@@ -127,3 +127,25 @@ int normalize_sip_target_uri(const char *input, char *out, size_t out_size)
     out[len] = '\0';
     return 0;
 }
+
+static int clamp_ms(int value_ms, int max_ms)
+{
+    if (value_ms < 0) return 0;
+    if (value_ms > max_ms) return max_ms;
+    return value_ms;
+}
+
+int clamp_sip_incoming_requires_ring_ms(int value_ms)
+{
+    return clamp_ms(value_ms, 600000);
+}
+
+int clamp_sip_incoming_block_after_hangup_ms(int value_ms)
+{
+    return clamp_ms(value_ms, 60000);
+}
+
+int clamp_hangup_on_door_unlock_delay_ms(int value_ms)
+{
+    return clamp_ms(value_ms, 30000);
+}

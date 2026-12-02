@@ -116,6 +116,11 @@ Image verification:
 make verify-image
 ```
 
+`make build` pads the cramfs image with `scripts/pad_image.sh`.
+`verify-image` first runs `scripts/check_image_header.sh --require-padding`
+(size <= `0x00b10000`, cramfs magic/signature, superblock size and padding;
+no Docker needed), then extracts the image.
+
 Full local verification:
 
 ```bash

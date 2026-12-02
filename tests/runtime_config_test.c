@@ -48,6 +48,15 @@ int main(void)
     CHECK(clamp_ring_snapshot_delay(4749) == 4500);
     CHECK(clamp_ring_snapshot_delay(4750) == 5000);
     CHECK(clamp_ring_snapshot_delay(5001) == 5000);
+    CHECK(clamp_sip_incoming_requires_ring_ms(-5) == 0);
+    CHECK(clamp_sip_incoming_requires_ring_ms(90000) == 90000);
+    CHECK(clamp_sip_incoming_requires_ring_ms(700000) == 600000);
+    CHECK(clamp_sip_incoming_block_after_hangup_ms(-1) == 0);
+    CHECK(clamp_sip_incoming_block_after_hangup_ms(10000) == 10000);
+    CHECK(clamp_sip_incoming_block_after_hangup_ms(90000) == 60000);
+    CHECK(clamp_hangup_on_door_unlock_delay_ms(-1) == 0);
+    CHECK(clamp_hangup_on_door_unlock_delay_ms(5000) == 5000);
+    CHECK(clamp_hangup_on_door_unlock_delay_ms(31000) == 30000);
     CHECK(clamp_recording_max_seconds(0) == 30);
     CHECK(clamp_recording_max_seconds(12) == 12);
     CHECK(clamp_recording_max_seconds(31) == 30);

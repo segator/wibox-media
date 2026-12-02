@@ -40,6 +40,11 @@ static int fake_invite_count;
 static int fake_ack_count;
 static int fake_bye_count;
 static int fake_cancel_count;
+static int fake_response_handled_count;
+static char mqtt_last_allowed_peers[256];
+static pj_bool_t fake_in_dialog;
+static int fake_incoming_enabled = -1;
+static int audio_frames_played;
 static int intercom_counts[INTERCOM_CMD_START_CALL_PANEL2 + 1];
 static int intercom_log[64];
 static int intercom_log_len;
@@ -108,6 +113,15 @@ static void reset_records(void) {
     snprintf(app_config.sip_listen_pipe, sizeof(app_config.sip_listen_pipe),
              "/tmp/wibox-orchestration-test.pipe");
     snprintf(local_ip_addr, sizeof(local_ip_addr), "192.0.2.10");
+    /* Tests that are not about the SIP ACL accept every peer. */
+    snprintf(app_config.sip_allowed_peers, sizeof(app_config.sip_allowed_peers), "any");
+    app_config.sip_incoming_calls_enabled = 1;
+    pthread_mutex_lock(&ring_state_mutex);
+    ring_in_progress = 0;
+    last_ring_ms = 0;
+    last_local_hangup_ms = 0;
+    door_hangup_generation++;
+    pthread_mutex_unlock(&ring_state_mutex);
 
     if (!call_active_mutex) {
         CHECK(pj_mutex_create_simple(&media_pool, "test-call", &call_active_mutex) == PJ_SUCCESS);
@@ -127,7 +141,7 @@ static void reset_records(void) {
     intercom_last_close_ms = 0;
     snprintf(intercom_last_close_reason, sizeof(intercom_last_close_reason), "none");
     reboot_requested = 0;
-    ringing_timeout_generation = 0;
+    ringing_timeout_generation++;  /* never reuse: stale timeout threads stay stale */
     quit_flag = PJ_FALSE;
     last_dtmf_event = 255;
     last_dtmf_timestamp = 0;
@@ -151,6 +165,13 @@ static void reset_records(void) {
     fake_ack_count = 0;
     fake_bye_count = 0;
     fake_cancel_count = 0;
+    fake_response_handled_count = 0;
+    fake_in_dialog = PJ_TRUE;
+    fake_incoming_enabled = -1;
+    audio_frames_played = 0;
+    last_video_keyframe_request_ms = 0;
+    sip_acl_denied_count = 0;
+    sip_acl_auto_warned = 0;
     pthread_mutex_lock(&intercom_record_mutex);
     memset(intercom_counts, 0, sizeof(intercom_counts));
     intercom_log_len = 0;
@@ -374,6 +395,7 @@ static void test_uart_and_control_paths(void) {
     handle_control_message("not-a-command");
 
     app_config.sip_outgoing_call_enabled = 0;
+    app_config.developer_simulated_ding_opens_panel = 1;
     handle_control_message("DING");
     CHECK(simulated_ding_panel_context_active);
     CHECK(mqtt_ring_state == 1);
@@ -668,6 +690,454 @@ static void test_sip_dispatch(void) {
     CHECK(on_rx_response(&request));
 }
 
+static void set_source(pjsip_rx_data *request, const char *ip) {
+    CHECK(inet_pton(AF_INET, ip, &request->pkt_info.src_addr.ipv4.sin_addr) == 1);
+}
+
+static void test_sip_info_scoping_and_acl(void) {
+    pjsip_rx_data request;
+    pjsip_msg message;
+    pjsip_msg_body body;
+
+    reset_records();
+    snprintf(app_config.outgoing_call_target, sizeof(app_config.outgoing_call_target),
+             "sip:1000@192.0.2.31:5060");
+    snprintf(app_config.sip_allowed_peers, sizeof(app_config.sip_allowed_peers), "auto");
+    app_config.sip_outgoing_call_enabled = 1;
+
+    /* Out-of-dialog INFO with '#' from the PBX itself: no call, no unlock. */
+    set_request_method(&request, &message, 0, "INFO");
+    set_source(&request, "192.0.2.31");
+    memset(&body, 0, sizeof(body));
+    body.data = (void *)"Signal=#\r\nDuration=160";
+    body.len = (unsigned int)strlen((const char *)body.data);
+    message.body = &body;
+    fake_sip_state = SIP_CALL_STATE_IDLE;
+    CHECK(on_rx_request(&request));
+    CHECK(fake_last_stateless_status == 481);
+    CHECK(intercom_counts[INTERCOM_CMD_UNLOCK_DOOR] == 0 && mqtt_unlock_count == 0);
+
+    /* Call established but INFO is not part of the dialog. */
+    fake_sip_state = SIP_CALL_STATE_ESTABLISHED;
+    fake_in_dialog = PJ_FALSE;
+    CHECK(on_rx_request(&request));
+    CHECK(fake_last_stateless_status == 481);
+    CHECK(mqtt_unlock_count == 0);
+
+    /* Ringing (not established) in-dialog INFO is still ignored. */
+    fake_in_dialog = PJ_TRUE;
+    fake_sip_state = SIP_CALL_STATE_RINGING;
+    CHECK(on_rx_request(&request));
+    CHECK(mqtt_unlock_count == 0);
+
+    /* In-dialog INFO during an established call unlocks. */
+    fake_sip_state = SIP_CALL_STATE_ESTABLISHED;
+    CHECK(on_rx_request(&request));
+    CHECK(fake_last_stateless_status == 200);
+    CHECK(intercom_counts[INTERCOM_CMD_UNLOCK_DOOR] == 1 && mqtt_unlock_count == 1);
+
+    /* Same INFO from a host outside sip_allowed_peers is forbidden. */
+    set_source(&request, "192.0.2.99");
+    CHECK(on_rx_request(&request));
+    CHECK(fake_last_stateless_status == 403);
+    CHECK(mqtt_unlock_count == 1);
+
+    /* INVITE from an unknown host never reaches the call module. */
+    set_request_method(&request, &message, FAKE_METHOD_INVITE, "INVITE");
+    set_source(&request, "203.0.113.5");
+    CHECK(on_rx_request(&request));
+    CHECK(fake_invite_count == 0 && fake_last_stateless_status == 403);
+
+    /* ACK from an unknown host is dropped silently. */
+    set_request_method(&request, &message, FAKE_METHOD_ACK, "ACK");
+    set_source(&request, "203.0.113.5");
+    fake_last_stateless_status = 0;
+    CHECK(on_rx_request(&request));
+    CHECK(fake_ack_count == 0 && fake_last_stateless_status == 0);
+
+    /* Responses from unknown hosts are consumed but ignored. */
+    CHECK(on_rx_response(&request));
+    CHECK(fake_response_handled_count == 0);
+    set_source(&request, "192.0.2.31");
+    CHECK(on_rx_response(&request));
+    CHECK(fake_response_handled_count == 1);
+
+    /* Widened list admits a LAN softphone. */
+    snprintf(app_config.sip_allowed_peers, sizeof(app_config.sip_allowed_peers),
+             "auto, 198.51.100.0/24");
+    set_request_method(&request, &message, FAKE_METHOD_INVITE, "INVITE");
+    set_source(&request, "198.51.100.20");
+    CHECK(on_rx_request(&request));
+    CHECK(fake_invite_count == 1);
+    CHECK(sip_acl_denied_count == 4);
+}
+
+static void test_keyframe_requests(void) {
+    int control[2];
+    char buffer[64];
+    ssize_t got;
+    pjsip_rx_data request;
+    pjsip_msg message;
+    pjsip_msg_body body;
+    struct sockaddr_in from;
+    const unsigned char pli[] = {
+        0x81, 206, 0x00, 0x02, 0, 0, 0, 1, 0, 0, 0, 2
+    };
+    const char *xml =
+        "<?xml version=\"1.0\"?><media_control><vc_primitive><to_encoder>"
+        "<picture_fast_update/></to_encoder></vc_primitive></media_control>";
+
+    reset_records();
+    CHECK(request_video_keyframe("no-worker") == -1);
+    CHECK(pipe(control) == 0);
+    CHECK(fcntl(control[0], F_SETFL, O_NONBLOCK) == 0);
+    video_bridge_pid = 4242;
+    video_bridge_control_fd = control[1];
+    video_bridge_has_sip_rtp = 1;
+    fake_sip_state = SIP_CALL_STATE_ESTABLISHED;
+    snprintf(fake_sip_session.remote_ip, sizeof(fake_sip_session.remote_ip),
+             "198.51.100.9");
+
+    /* SIP INFO picture_fast_update forces an IDR and is answered 200. */
+    set_request_method(&request, &message, 0, "INFO");
+    set_message_body(&message, &body, xml);
+    CHECK(handle_sip_info_dtmf(&request));
+    CHECK(fake_last_stateless_status == 200);
+    got = read(control[0], buffer, sizeof(buffer) - 1);
+    CHECK(got == 10 && memcmp(buffer, "FORCE_IDR\n", 10) == 0);
+    CHECK(mqtt_unlock_count == 0);
+
+    /* A burst of requests is rate-limited. */
+    CHECK(request_video_keyframe("burst") == 0);
+    CHECK(read(control[0], buffer, sizeof(buffer)) < 0);
+
+    /* RTCP PLI from the call peer forces an IDR. */
+    last_video_keyframe_request_ms = 0;
+    memset(&from, 0, sizeof(from));
+    from.sin_family = AF_INET;
+    CHECK(inet_pton(AF_INET, "198.51.100.9", &from.sin_addr) == 1);
+    handle_video_rtcp_packet(pli, sizeof(pli), &from);
+    got = read(control[0], buffer, sizeof(buffer) - 1);
+    CHECK(got == 10);
+
+    /* PLI from another host or without a SIP video sink is ignored. */
+    last_video_keyframe_request_ms = 0;
+    CHECK(inet_pton(AF_INET, "198.51.100.10", &from.sin_addr) == 1);
+    handle_video_rtcp_packet(pli, sizeof(pli), &from);
+    CHECK(read(control[0], buffer, sizeof(buffer)) < 0);
+    CHECK(inet_pton(AF_INET, "198.51.100.9", &from.sin_addr) == 1);
+    video_bridge_has_sip_rtp = 0;
+    handle_video_rtcp_packet(pli, sizeof(pli), &from);
+    CHECK(read(control[0], buffer, sizeof(buffer)) < 0);
+
+    /* The RTCP socket binds video_rtp_port + 1 and is polled safely. */
+    app_config.video_rtp_port = 0;
+    CHECK(setup_video_rtcp_socket() == -1);
+    video_rtcp_socket = -1;
+    poll_video_rtcp();
+
+    video_bridge_pid = -1;
+    video_bridge_control_fd = -1;
+    close(control[0]);
+    close(control[1]);
+}
+
+static const unsigned char alarm_frame[4] = {0xfb, 0x11, 0x00, 0x1c};
+static const unsigned char handset_frame[4] = {0xfb, 0x23, 0x00, 0x2e};
+
+static void send_invite_from(const char *ip) {
+    pjsip_rx_data request;
+    pjsip_msg message;
+
+    set_request_method(&request, &message, FAKE_METHOD_INVITE, "INVITE");
+    set_source(&request, ip);
+    fake_last_stateless_status = 0;
+    CHECK(on_rx_request(&request));
+}
+
+static void test_acl_auto_with_outgoing_disabled(void) {
+    reset_records();
+    snprintf(app_config.outgoing_call_target, sizeof(app_config.outgoing_call_target),
+             "sip:100@192.0.2.31:5060");
+    snprintf(app_config.sip_allowed_peers, sizeof(app_config.sip_allowed_peers), "auto");
+    app_config.sip_outgoing_call_enabled = 0;
+
+    /* auto follows the outgoing target only while outgoing SIP is enabled. */
+    send_invite_from("192.0.2.31");
+    CHECK(fake_invite_count == 0 && fake_last_stateless_status == 403);
+    send_invite_from("198.51.100.13");
+    CHECK(fake_invite_count == 0 && fake_last_stateless_status == 403);
+
+    /* The talk-back host is configured from Home Assistant. */
+    mqtt_set_sip_allowed_peers_callback(" 198.51.100.13 ", NULL);
+    CHECK(strcmp(app_config.sip_allowed_peers, "198.51.100.13") == 0);
+    CHECK(strcmp(mqtt_last_allowed_peers, "198.51.100.13") == 0);
+    send_invite_from("198.51.100.13");
+    CHECK(fake_invite_count == 1);
+    send_invite_from("192.0.2.31");
+    CHECK(fake_invite_count == 1 && fake_last_stateless_status == 403);
+
+    /* Invalid input is rejected and the previous value re-published. */
+    mqtt_set_sip_allowed_peers_callback("not-an-ip", NULL);
+    CHECK(strcmp(app_config.sip_allowed_peers, "198.51.100.13") == 0);
+    CHECK(strcmp(mqtt_last_allowed_peers, "198.51.100.13") == 0);
+    /* Clearing the text field restores auto. */
+    mqtt_set_sip_allowed_peers_callback("", NULL);
+    CHECK(strcmp(app_config.sip_allowed_peers, "auto") == 0);
+    mqtt_set_sip_outgoing_call_enabled_callback(1, NULL);
+    send_invite_from("192.0.2.31");
+    CHECK(fake_invite_count == 2);
+
+    mqtt_set_sip_incoming_calls_enabled_callback(0, NULL);
+    CHECK(app_config.sip_incoming_calls_enabled == 0 && fake_incoming_enabled == 0);
+    mqtt_set_sip_incoming_calls_enabled_callback(1, NULL);
+    CHECK(fake_incoming_enabled == 1);
+}
+
+static void test_ring_survives_sip_failure(void) {
+    pthread_t thread;
+    ringing_timeout_request_t *request;
+
+    /* Real panel ring, outgoing SIP answered 404: ringing must continue. */
+    reset_records();
+    app_config.sip_outgoing_call_enabled = 1;
+    handle_uart_frame(alarm_frame);
+    CHECK(fake_make_call_count == 1 && fake_sip_state == SIP_CALL_STATE_CALLING);
+    CHECK(strcmp(mqtt_last_media_state, "ringing") == 0);
+    fake_sip_state = SIP_CALL_STATE_IDLE;
+    on_call_state_change(SIP_CALL_STATE_CALLING, SIP_CALL_STATE_IDLE, NULL);
+    CHECK(strcmp(mqtt_last_media_state, "ringing") == 0);
+    CHECK(get_ring_in_progress());
+    /* The handset ends the ring. */
+    handle_uart_frame(handset_frame);
+    CHECK(strcmp(mqtt_last_media_state, "idle") == 0);
+    CHECK(!get_ring_in_progress());
+
+    /* Outgoing disabled: a cancelled incoming attempt keeps ringing, an
+     * established and ended talk-back call returns to idle. */
+    reset_records();
+    handle_uart_frame(alarm_frame);
+    CHECK(fake_make_call_count == 0);
+    CHECK(strcmp(mqtt_last_media_state, "ringing") == 0);
+    on_call_state_change(SIP_CALL_STATE_INCOMING, SIP_CALL_STATE_IDLE, NULL);
+    CHECK(strcmp(mqtt_last_media_state, "ringing") == 0);
+    on_call_state_change(SIP_CALL_STATE_INCOMING, SIP_CALL_STATE_ESTABLISHED, NULL);
+    CHECK(strcmp(mqtt_last_media_state, "established") == 0);
+    CHECK(!get_ring_in_progress());
+    on_call_state_change(SIP_CALL_STATE_ESTABLISHED, SIP_CALL_STATE_IDLE, NULL);
+    CHECK(strcmp(mqtt_last_media_state, "idle") == 0);
+
+    /* No ring pending: a failed SIP attempt still returns to idle. */
+    reset_records();
+    mqtt_publish_media_state("ringing");
+    on_call_state_change(SIP_CALL_STATE_CALLING, SIP_CALL_STATE_FAILED, NULL);
+    CHECK(strcmp(mqtt_last_media_state, "idle") == 0);
+
+    /* Ring timeout while the SIP attempt is still active: the ring ends and
+     * the later SIP failure publishes idle. */
+    reset_records();
+    app_config.sip_outgoing_call_enabled = 1;
+    handle_uart_frame(alarm_frame);
+    request = calloc(1, sizeof(*request));
+    CHECK(request != NULL);
+    pthread_mutex_lock(&ringing_timeout_mutex);
+    request->generation = ringing_timeout_generation;
+    pthread_mutex_unlock(&ringing_timeout_mutex);
+    request->timeout_seconds = 1;
+    CHECK(pthread_create(&thread, NULL, ringing_timeout_thread_func, request) == 0);
+    CHECK(pthread_join(thread, NULL) == 0);
+    CHECK(!get_ring_in_progress());
+    CHECK(strcmp(mqtt_last_media_state, "ringing") == 0);
+    fake_sip_state = SIP_CALL_STATE_IDLE;
+    on_call_state_change(SIP_CALL_STATE_RINGING, SIP_CALL_STATE_IDLE, NULL);
+    CHECK(strcmp(mqtt_last_media_state, "idle") == 0);
+    invalidate_ringing_timeout("test-end");
+}
+
+static void test_incoming_ring_guard(void) {
+    unsigned long long now;
+
+    reset_records();
+    app_config.sip_incoming_requires_ring_ms = 90000;
+
+    /* No ring yet: the building line must not be opened. */
+    send_invite_from("198.51.100.13");
+    CHECK(fake_invite_count == 0 && fake_last_stateless_status == 486);
+
+    /* A panel ring opens the window. */
+    handle_uart_frame(alarm_frame);
+    send_invite_from("198.51.100.13");
+    CHECK(fake_invite_count == 1);
+
+    /* The handset answered: the ring is consumed. */
+    handle_uart_frame(handset_frame);
+    send_invite_from("198.51.100.13");
+    CHECK(fake_invite_count == 1 && fake_last_stateless_status == 486);
+
+    /* An expired ring does not count. */
+    now = now_ms();
+    last_ring_ms = now - 90001ULL;
+    CHECK(strcmp(incoming_invite_rejection(now), "no-recent-ring") == 0);
+    last_ring_ms = now - 1000ULL;
+    CHECK(incoming_invite_rejection(now) == NULL);
+
+    /* re-INVITEs inside the current call are never blocked. */
+    last_ring_ms = 0;
+    fake_sip_state = SIP_CALL_STATE_ESTABLISHED;
+    fake_in_dialog = PJ_TRUE;
+    send_invite_from("198.51.100.13");
+    CHECK(fake_invite_count == 2);
+
+    /* Re-dial right after the WiBox hung up is refused. */
+    reset_records();
+    app_config.sip_incoming_block_after_hangup_ms = 10000;
+    handle_uart_frame(alarm_frame);
+    fake_sip_state = SIP_CALL_STATE_ESTABLISHED;
+    terminate_call_from_serial("test-panel-hangup");
+    CHECK(fake_terminate_count == 1 && fake_sip_state == SIP_CALL_STATE_IDLE);
+    CHECK(last_local_hangup_ms != 0 && last_ring_ms == 0);
+    send_invite_from("198.51.100.13");
+    CHECK(fake_invite_count == 0 && fake_last_stateless_status == 486);
+    now = now_ms();
+    last_local_hangup_ms = now - 10001ULL;
+    CHECK(incoming_invite_rejection(now) == NULL);
+    send_invite_from("198.51.100.13");
+    CHECK(fake_invite_count == 1);
+
+    /* Both guards off (defaults): behaviour unchanged. */
+    reset_records();
+    send_invite_from("198.51.100.13");
+    CHECK(fake_invite_count == 1);
+}
+
+static void test_door_unlock_delayed_hangup(void) {
+    reset_records();
+    app_config.hangup_on_door_unlock = 1;
+    app_config.hangup_on_door_unlock_delay_ms = 100;
+    fake_sip_state = SIP_CALL_STATE_ESTABLISHED;
+    snprintf(fake_sip_session.call_id_buf, sizeof(fake_sip_session.call_id_buf), "call-1");
+    mqtt_open_door_callback(NULL);
+    CHECK(mqtt_unlock_count == 1);
+    CHECK(fake_terminate_count == 0);
+    usleep(400000);
+    CHECK(fake_terminate_count == 1 && fake_sip_state == SIP_CALL_STATE_IDLE);
+    CHECK(last_local_hangup_ms != 0);
+
+    /* The call that was unlocked ended and another one started: keep it. */
+    reset_records();
+    app_config.hangup_on_door_unlock = 1;
+    app_config.hangup_on_door_unlock_delay_ms = 100;
+    fake_sip_state = SIP_CALL_STATE_ESTABLISHED;
+    snprintf(fake_sip_session.call_id_buf, sizeof(fake_sip_session.call_id_buf), "call-2");
+    mqtt_open_door_callback(NULL);
+    snprintf(fake_sip_session.call_id_buf, sizeof(fake_sip_session.call_id_buf), "call-3");
+    usleep(400000);
+    CHECK(fake_terminate_count == 0 && fake_sip_state == SIP_CALL_STATE_ESTABLISHED);
+
+    /* Delay 0 keeps the immediate hang-up. */
+    reset_records();
+    app_config.hangup_on_door_unlock = 1;
+    fake_sip_state = SIP_CALL_STATE_ESTABLISHED;
+    mqtt_open_door_callback(NULL);
+    CHECK(fake_terminate_count == 1 && last_local_hangup_ms != 0);
+
+    mqtt_set_hangup_on_door_unlock_delay_ms_callback(99999, NULL);
+    CHECK(app_config.hangup_on_door_unlock_delay_ms == 30000);
+    mqtt_set_sip_incoming_requires_ring_ms_callback(90000, NULL);
+    CHECK(app_config.sip_incoming_requires_ring_ms == 90000);
+    mqtt_set_sip_incoming_block_after_hangup_ms_callback(-5, NULL);
+    CHECK(app_config.sip_incoming_block_after_hangup_ms == 0);
+}
+
+static void test_simulated_ding_keeps_line_closed(void) {
+    reset_records();
+    CHECK(app_config.developer_simulated_ding_opens_panel == 0);
+    handle_control_message("DING");
+    CHECK(intercom_counts[INTERCOM_CMD_START_CALL] == 0);
+    CHECK(!simulated_ding_panel_context_active && !get_call_active_status());
+    CHECK(strcmp(mqtt_last_media_state, "ringing") == 0);
+    mqtt_simulate_handset_answered_callback(NULL);
+    CHECK(intercom_counts[INTERCOM_CMD_STOP_CALL] == 0);
+    CHECK(strcmp(mqtt_last_media_state, "idle") == 0);
+
+    mqtt_set_developer_simulated_ding_opens_panel_callback(1, NULL);
+    handle_control_message("DING");
+    CHECK(intercom_counts[INTERCOM_CMD_START_CALL] == 1);
+    mqtt_simulate_handset_answered_callback(NULL);
+    CHECK(intercom_counts[INTERCOM_CMD_STOP_CALL] == 1);
+}
+
+static void* run_audio_output(void* arg) {
+    (void)arg;
+    return audio_output_handler(NULL);
+}
+
+static void send_rtp_burst(int sender, const struct sockaddr_in *to, int count) {
+    unsigned char packet[172];
+    int i;
+
+    memset(packet, 0xd5, sizeof(packet));
+    packet[0] = 0x80;
+    packet[1] = 8;
+    for (i = 0; i < count; i++) {
+        packet[3] = (unsigned char)i;
+        CHECK(sendto(sender, packet, sizeof(packet), 0,
+                     (const struct sockaddr *)to, sizeof(*to)) == (ssize_t)sizeof(packet));
+    }
+}
+
+static void wait_for_frames(int expected) {
+    int waited;
+    for (waited = 0; waited < 100 && audio_frames_played < expected; waited++) {
+        usleep(10000);
+    }
+}
+
+static void test_audio_rx_source_filter(void) {
+    struct sockaddr_in local;
+    socklen_t local_len = sizeof(local);
+    int sender;
+    pthread_t thread;
+
+    reset_records();
+    rtp_socket = socket(AF_INET, SOCK_DGRAM, 0);
+    sender = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(rtp_socket >= 0 && sender >= 0);
+    memset(&local, 0, sizeof(local));
+    local.sin_family = AF_INET;
+    local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(bind(rtp_socket, (struct sockaddr *)&local, sizeof(local)) == 0);
+    CHECK(getsockname(rtp_socket, (struct sockaddr *)&local, &local_len) == 0);
+
+    set_audio_engine_running(1);
+    CHECK(pthread_create(&thread, NULL, run_audio_output, NULL) == 0);
+
+    /* No SIP target: packets are drained and never played. */
+    send_rtp_burst(sender, &local, 3);
+    usleep(100000);
+    CHECK(audio_frames_played == 0);
+
+    /* Target is another host: our 127.0.0.1 packets are rejected. */
+    start_audio_session("127.0.0.2", 9000);
+    send_rtp_burst(sender, &local, 3);
+    usleep(100000);
+    CHECK(audio_frames_played == 0);
+
+    /* Target is the real sender: packets reach the speaker. */
+    clear_audio_sip_target();
+    start_audio_session("127.0.0.1", 9000);
+    send_rtp_burst(sender, &local, 3);
+    wait_for_frames(3);
+    CHECK(audio_frames_played == 3);
+
+    set_audio_engine_running(0);
+    CHECK(pthread_join(thread, NULL) == 0);
+    clear_audio_sip_target();
+    close(sender);
+    close(rtp_socket);
+    rtp_socket = -1;
+}
+
 int main(void) {
     test_dtmf_paths();
     test_intercom_and_call_transitions();
@@ -675,6 +1145,14 @@ int main(void) {
     test_uart_and_control_paths();
     test_mqtt_callbacks_and_runtime_config();
     test_sip_dispatch();
+    test_sip_info_scoping_and_acl();
+    test_keyframe_requests();
+    test_audio_rx_source_filter();
+    test_acl_auto_with_outgoing_disabled();
+    test_ring_survives_sip_failure();
+    test_incoming_ring_guard();
+    test_door_unlock_delayed_hangup();
+    test_simulated_ding_keeps_line_closed();
     test_secondary_camera_guards();
     test_secondary_camera_call_flow();
     test_secondary_camera_mqtt_settings();
@@ -729,7 +1207,13 @@ const sip_call_session_t *sip_calling_get_session(void) {
     return fake_sip_state == SIP_CALL_STATE_IDLE ? NULL : &fake_sip_session;
 }
 pj_bool_t sip_calling_check_timeout(void) { return PJ_FALSE; }
-pj_bool_t sip_calling_handle_response(pjsip_rx_data *data) { (void)data; return PJ_TRUE; }
+pj_bool_t sip_calling_handle_response(pjsip_rx_data *data) {
+    (void)data; fake_response_handled_count++; return PJ_TRUE;
+}
+pj_bool_t sip_calling_request_in_dialog(pjsip_rx_data *data, pj_bool_t require_to_tag) {
+    (void)data; (void)require_to_tag; return fake_in_dialog;
+}
+void sip_calling_set_incoming_calls_enabled(int enabled) { fake_incoming_enabled = enabled; }
 pj_status_t sip_calling_handle_incoming_invite(pjsip_rx_data *data) {
     (void)data; fake_invite_count++; return fake_invite_status;
 }
@@ -795,6 +1279,14 @@ void mqtt_publish_outgoing_call_timeout(int timeout) { (void)timeout; }
 void mqtt_publish_ring_snapshot_delay(int delay) { (void)delay; }
 void mqtt_publish_call_forward_enabled(int enabled) { (void)enabled; }
 void mqtt_publish_rtsp_enabled(int enabled) { (void)enabled; }
+void mqtt_publish_sip_allowed_peers(const char *peers) {
+    snprintf(mqtt_last_allowed_peers, sizeof(mqtt_last_allowed_peers), "%s", peers ? peers : "");
+}
+void mqtt_publish_sip_incoming_calls_enabled(int enabled) { (void)enabled; }
+void mqtt_publish_sip_incoming_requires_ring_ms(int value) { (void)value; }
+void mqtt_publish_sip_incoming_block_after_hangup_ms(int value) { (void)value; }
+void mqtt_publish_hangup_on_door_unlock_delay_ms(int value) { (void)value; }
+void mqtt_publish_developer_simulated_ding_opens_panel(int enabled) { (void)enabled; }
 void mqtt_publish_video_secondary_enabled(int enabled) {
     mqtt_secondary_enabled_state = enabled;
 }
@@ -865,7 +1357,7 @@ int audio_hw_get_frame(unsigned char *buffer, size_t size) {
     memset(buffer, 0xd5, size); return (int)size;
 }
 int audio_hw_send_frame(const unsigned char *buffer, size_t size) {
-    (void)buffer; return (int)size;
+    (void)buffer; audio_frames_played++; return (int)size;
 }
 int audio_hw_frame_size(void) { return 160; }
 

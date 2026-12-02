@@ -28,6 +28,8 @@ outgoing_call_target=sip:1000@192.168.0.31:5060
 outgoing_call_timeout=60
 sip_port=5060
 rtp_port=8000
+sip_incoming_calls_enabled=1
+sip_allowed_peers=auto
 
 video_enabled=0
 video_rtp_port=8002
@@ -214,6 +216,83 @@ rtsp://<user>:<password>@<wibox-ip>:8554/live
 RTSP Basic auth is plaintext on the LAN. It prevents accidental unauthenticated
 clients; it is not a replacement for network-level isolation.
 
+## SIP Peer Scoping
+
+`sip_allowed_peers` limits which hosts may talk SIP to the WiBox. Requests from
+other hosts get `403 Forbidden` and their responses are ignored. Set it from Home
+Assistant (**SIP Allowed Peers** text entity) or in the config file.
+Comma-separated tokens:
+
+| Token | Meaning |
+|-------|---------|
+| `auto` (default) | the IPv4 host of `outgoing_call_target` (your PBX), **only while outgoing SIP calls are enabled**; with `sip_outgoing_call_enabled=0` it matches no host |
+| `192.168.0.40` | one IPv4 address |
+| `192.168.0.0/24` | an IPv4 subnet |
+| `any` | every host (behaviour before this setting existed) |
+
+Examples:
+
+```ini
+# PBX only (default)
+sip_allowed_peers=auto
+# PBX plus a softphone subnet that calls the WiBox directly
+sip_allowed_peers=auto,192.168.0.0/24
+```
+
+If `outgoing_call_target` uses a hostname, `auto` cannot be resolved; the daemon
+then accepts every peer and logs a warning, so set explicit addresses.
+
+If the WiBox does not call out (`sip_outgoing_call_enabled=0`) and another host
+calls in, for example a talk-back server that calls the WiBox after a ring, list
+that host explicitly (`sip_allowed_peers=192.168.0.13`). With only `auto` and
+outgoing calls disabled every incoming call is rejected; the daemon logs a clear
+warning at startup, when either setting changes, and on each rejection.
+
+Other rules:
+
+- `OPTIONS` keepalives are still answered for any host.
+- ACK, BYE, CANCEL, INFO and re-INVITE must match the current dialog (Call-ID
+  and tags). Anything else gets `481` and changes nothing.
+- SIP INFO DTMF (`#` opens the door) is only accepted inside an established
+  call; an out-of-dialog INFO never unlocks.
+- Incoming RTP audio (and RTP DTMF) is only accepted from the call's remote
+  address.
+- `sip_incoming_calls_enabled=0` (HA switch **SIP Incoming Calls Enabled**)
+  declines new incoming INVITEs with `603`; outgoing calls and re-INVITEs are
+  unaffected.
+
+### Building-line guards for incoming calls
+
+Answering an incoming INVITE sends `START_CALL`, which occupies the shared
+building line (the panel camera turns on and other flats cannot use the line).
+Two optional guards refuse new incoming INVITEs with `486 Busy Here` and a log
+line; re-INVITEs inside the current call are never affected:
+
+| Setting / HA entity | Default | Effect |
+|---------------------|---------|--------|
+| `sip_incoming_requires_ring_ms` / **SIP Incoming Requires Ring Within** | `0` (off) | accept a new incoming call only within this many ms after a panel ring (recommended `90000`). A ring stops counting once the handset answers, the panel hangs up or the WiBox hangs up. |
+| `sip_incoming_block_after_hangup_ms` / **SIP Incoming Blocked After Hang-up** | `0` (off) | refuse new incoming calls for this many ms after the WiBox itself ended a call (door unlock, panel hang-up, handset). Clients such as HomeKit may re-dial within milliseconds of our BYE; `10000` is a good value. |
+
+### Ringing and failed SIP legs
+
+`media_state=ringing` starts with a panel ring and lasts until the handset
+answers (`FB 23`), the panel hangs up, a SIP call is established, or the ring
+timeout (`outgoing_call_timeout`) expires. It does not depend on the SIP result:
+if the outgoing call fails (e.g. `404` because no SIP client is registered) or
+an incoming attempt is cancelled before answer, the ring continues. With
+`sip_outgoing_call_enabled=0` no INVITE is sent and the same rules apply.
+
+### Hang-up after door unlock
+
+With `hangup_on_door_unlock=1`, an MQTT door unlock during a SIP call ends the
+call. `hangup_on_door_unlock_delay_ms` (HA number **Hang Up Delay After Door
+Unlock**, default `0` = immediately) keeps the call, and the visitor's video,
+for that long first. The delayed hang-up is skipped if that call already ended.
+- A video peer can request a keyframe with RTCP PLI/FIR sent to
+  `video_rtp_port + 1` (default UDP 8003) or with SIP INFO
+  `application/media_control+xml` `picture_fast_update`. Requests are
+  rate-limited to one IDR per 500 ms.
+
 ## Network Endpoints
 
 The custom image exposes small LAN services intended for a trusted home network:
@@ -221,9 +300,10 @@ The custom image exposes small LAN services intended for a trusted home network:
 | Endpoint | Default | Auth | Purpose |
 |----------|---------|------|---------|
 | SSH | TCP 22 | Dropbear password/key auth | administration and recovery |
-| SIP | UDP 5060 | none | call signaling |
-| RTP audio | UDP 8000 | none | PCMA media for SIP |
+| SIP | UDP 5060 | source allow-list (`sip_allowed_peers`) | call signaling |
+| RTP audio | UDP 8000 | accepted only from the call peer | PCMA media for SIP |
 | RTP video | UDP 8002 | none | H.264 media for SIP when `video_enabled=1` |
+| RTCP video | UDP 8003 | accepted only from the call peer | PLI/FIR keyframe requests |
 | RTSP | TCP 8554 | optional Basic auth | Frigate/go2rtc/VLC stream when `rtsp_enabled=1` |
 | Prometheus | TCP 9617 | none | `/metrics` and `/healthz` |
 | MQTT | outbound TCP 1883 | broker credentials | Home Assistant integration |
@@ -422,10 +502,23 @@ wibox/<hostname>/video/enabled/set = ON|OFF
 wibox/<hostname>/rtsp/enabled/set = ON|OFF
 wibox/<hostname>/video/bitrate_kbps/set = 512..4096
 wibox/<hostname>/call/timeout_seconds/set = 10..120
+wibox/<hostname>/call/hangup_on_door_unlock/set = ON|OFF
+wibox/<hostname>/call/hangup_on_door_unlock_delay_ms/set = 0..30000
+wibox/<hostname>/sip/allowed_peers/set = auto|any|A.B.C.D|A.B.C.D/N,...
+wibox/<hostname>/sip/incoming_enabled/set = ON|OFF
+wibox/<hostname>/sip/incoming_requires_ring_ms/set = 0..600000
+wibox/<hostname>/sip/incoming_block_after_hangup_ms/set = 0..60000
+wibox/<hostname>/developer/simulated_ding_opens_panel/set = ON|OFF
 wibox/<hostname>/call_forward/enabled/set = ON|OFF
 wibox/<hostname>/firmware/update/check/set = PRESS
 wibox/<hostname>/firmware/update/install/set = PRESS
 ```
+
+Settings changed from Home Assistant are sent as retained `.../set` commands,
+so the broker keeps them and replays them every time the daemon connects; the
+value in `/mnt/mtd/sip_media.conf` only applies until then. Every command topic
+advertised in discovery is subscribed (the host MQTT test checks this; before
+this fix `call/hangup_on_door_unlock/set` was not, so that switch did nothing).
 
 State topics:
 
@@ -552,7 +645,13 @@ this is not the main door opener; it is intended for installations wired with an
 additional F1 relay, for example an auxiliary door, lights or lift control.
 
 `developer/simulate_ding/set` writes the configured `ding_message` to
-`/tmp/pipe_sip`, equivalent to `echo DING > /tmp/pipe_sip`. It does not
+`/tmp/pipe_sip`, equivalent to `echo DING > /tmp/pipe_sip`. By default the
+simulated ring only runs the normal ring path (media state, snapshot, SIP
+routing, timeout): it does **not** send `START_CALL`, because on a real
+building that occupies the shared line and turns the panel camera on with
+nobody there. Set `developer_simulated_ding_opens_panel=1` (HA switch
+**Developer Simulated DING Opens Panel**) to open the panel context as well, e.g.
+on a bench. It does not
 duplicate the doorbell logic in the MQTT handler; it triggers the existing local
 control-pipe path. The command only runs while `developer/mode` is `ON`; when
 developer mode is `OFF`, Home Assistant marks the button unavailable and direct

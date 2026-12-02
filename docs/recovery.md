@@ -97,7 +97,9 @@ reset
 ```
 
 The image must fit in `mtd4` (`0x00b10000`, 11,599,872 bytes). Release images
-are built to fit this partition.
+are built to fit this partition and are padded with `0xff` to a 64 KiB multiple
+plus one spare 64 KiB block, so a `dd` to `/dev/mtdblock4` cannot lose the end
+of the filesystem (upstream issue #57).
 
 ## After Recovery
 

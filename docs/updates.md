@@ -110,6 +110,13 @@ Install an image already present on the WiBox:
 /usr/bin/firmware_update --image /tmp/update.img --expected-md5 0123456789abcdef0123456789abcdef
 ```
 
+The file must be a cramfs image (magic and `Compressed ROMFS` signature, with a
+superblock size not larger than the file) of at most `0x00b10000` bytes, the
+`mtd4` size. Trailing padding, such as the `0xff` fill of release images or a
+full-partition dump, is accepted. Before erasing `mtd4` the updater locks its
+memory (`mlockall`), because its own binary and TLS libraries live in `/usr`;
+if that fails it stops without touching flash.
+
 Skip reboot after flashing, for controlled tests only:
 
 ```sh

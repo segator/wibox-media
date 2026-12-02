@@ -74,9 +74,19 @@ def send_initial_commands(conn):
     conn.sendall(publish("wibox/test/call/timeout_seconds/set", "45", retain=True))
     conn.sendall(publish("wibox/test/snapshot/ring_delay_ms/set", "1500", retain=True))
     conn.sendall(publish("wibox/test/call_forward/enabled/set", "OFF", retain=True))
+    # Settings chosen in Home Assistant are retained and replayed on connect.
+    conn.sendall(publish("wibox/test/call/hangup_on_door_unlock/set", "OFF", retain=True))
+    conn.sendall(publish("wibox/test/sip/allowed_peers/set", "198.51.100.13", retain=True))
+    conn.sendall(publish("wibox/test/sip/incoming_enabled/set", "OFF", retain=True))
+    conn.sendall(publish("wibox/test/sip/incoming_requires_ring_ms/set", "90000", retain=True))
+    conn.sendall(publish("wibox/test/sip/incoming_block_after_hangup_ms/set", "10000",
+                         retain=True))
+    conn.sendall(publish("wibox/test/call/hangup_on_door_unlock_delay_ms/set", "5000",
+                         retain=True))
+    conn.sendall(publish("wibox/test/developer/simulated_ding_opens_panel/set", "ON",
+                         retain=True))
     # Settings are replayed from retained messages, like the other HA settings.
     conn.sendall(publish("wibox/test/camera/secondary/max_ms/set", "7000", retain=True))
-    conn.sendall(publish("wibox/test/call/hangup_on_door_unlock/set", "OFF", retain=True))
     conn.sendall(publish("wibox/test/camera/secondary/set", "PRESS", retain=True))
     conn.sendall(publish("wibox/test/f1/trigger/set", "PRESS"))
     conn.sendall(publish("wibox/test/camera/secondary/set", "PRESS"))
@@ -216,6 +226,22 @@ def main():
     if broker_errors:
         print("; ".join(broker_errors), file=sys.stderr)
         return 1
+    for topic, value in (("wibox/test/sip/allowed_peers", "198.51.100.13"),
+                         ("wibox/test/sip/incoming_enabled", "OFF"),
+                         ("wibox/test/sip/incoming_requires_ring_ms", "90000"),
+                         ("wibox/test/sip/incoming_block_after_hangup_ms", "10000"),
+                         ("wibox/test/call/hangup_on_door_unlock_delay_ms", "5000"),
+                         ("wibox/test/developer/simulated_ding_opens_panel", "ON"),
+                         ("wibox/test/call/hangup_on_door_unlock", "OFF")):
+        if (topic, value) not in published:
+            print(f"missing settings state publish {topic}={value}", file=sys.stderr)
+            return 1
+    for object_id in ("sip_allowed_peers", "sip_incoming_calls_enabled",
+                      "sip_incoming_requires_ring", "sip_incoming_block_after_hangup",
+                      "hangup_on_door_unlock_delay", "developer_simulated_ding_opens_panel"):
+        if not any(topic.endswith(f"_{object_id}/config") for topic, _ in published):
+            print(f"missing {object_id} Home Assistant discovery publish", file=sys.stderr)
+            return 1
     if (1, "wibox/test/call/id", ACTIVE_CALL_ID) not in session_publishes:
         print("active call ID was not restored after MQTT reconnect", file=sys.stderr)
         return 1

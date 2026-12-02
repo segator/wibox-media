@@ -4,6 +4,7 @@
 	docker docker-shell build build-media prepare-base test verify verify-image \
 	test-mqtt test-call-flow test-call-session-edge test-config test-runtime-config \
 	test-uart-protocol test-sip-sdp test-sip-calling test-sip-media-orchestration test-intercom test-prometheus test-rtsp \
+	test-sip-acl test-keyframe-request test-image-tools test-boot-scripts \
 	test-audio-hw test-video-worker test-h264-annexb test-snapshot-file \
 	test-firmware-update test-hardware-watchdog test-app-watchdog \
 	test-runtime-contract test-spec-coverage test-device-contract \
@@ -41,11 +42,13 @@ build-media: prepare-base
 
 test: test-mqtt test-call-flow test-call-session-edge test-config \
 	test-runtime-config test-uart-protocol test-sip-sdp test-sip-calling \
+	test-sip-acl test-keyframe-request \
 	test-sip-media-orchestration test-intercom \
 	test-prometheus test-rtsp test-audio-hw test-video-worker \
 	test-h264-annexb test-snapshot-file test-firmware-update \
 	test-hardware-watchdog test-app-watchdog test-runtime-contract \
-	test-spec-coverage test-device-contract test-watchdog test-wifi-portal
+	test-spec-coverage test-device-contract test-watchdog test-wifi-portal \
+	test-image-tools test-boot-scripts
 
 test-mqtt:
 	tests/mqtt_native_mock.py
@@ -92,6 +95,20 @@ test-sip-sdp:
 			tests/sip_sdp_test.c src/sip_media/sip_sdp.c -o "$$bin"; \
 		"$$bin"
 
+test-sip-acl:
+	@set -e; bin=/tmp/wibox_sip_acl_test; \
+		trap 'rm -f "$$bin"' EXIT; \
+		$(CC) -Wall -Wextra -Werror -std=gnu99 -Isrc/sip_media \
+			tests/sip_acl_test.c src/sip_media/sip_acl.c -o "$$bin"; \
+		"$$bin"
+
+test-keyframe-request:
+	@set -e; bin=/tmp/wibox_keyframe_request_test; \
+		trap 'rm -f "$$bin"' EXIT; \
+		$(CC) -Wall -Wextra -Werror -std=gnu99 -Isrc/sip_media \
+			tests/keyframe_request_test.c src/sip_media/keyframe_request.c -o "$$bin"; \
+		"$$bin"
+
 test-sip-calling:
 	@set -e; bin=/tmp/wibox_sip_calling_mock_test; \
 		trap 'rm -f "$$bin"' EXIT; \
@@ -108,6 +125,7 @@ test-sip-media-orchestration:
 			tests/sip_media_orchestration_test.c tests/fake_pjsip.c \
 			src/sip_media/config.c src/sip_media/runtime_config.c \
 			src/sip_media/call_session.c src/sip_media/uart_protocol.c \
+			src/sip_media/sip_acl.c src/sip_media/keyframe_request.c \
 			-o "$$bin"; \
 		"$$bin"
 
@@ -178,7 +196,7 @@ test-firmware-update:
 			tests/firmware_update_mock_test.c \
 			-Wl,--wrap=open -Wl,--wrap=write -Wl,--wrap=close \
 			-Wl,--wrap=ioctl -Wl,--wrap=umount2 -Wl,--wrap=fsync \
-			-Wl,--wrap=reboot -o "$$bin"; \
+			-Wl,--wrap=reboot -Wl,--wrap=mlockall -o "$$bin"; \
 		"$$bin"
 
 test-hardware-watchdog:
@@ -208,6 +226,12 @@ test-watchdog:
 
 test-wifi-portal:
 	sh tests/wifi_portal_test.sh
+
+test-image-tools:
+	sh tests/image_tools_test.sh
+
+test-boot-scripts:
+	sh tests/boot_scripts_test.sh
 
 coverage:
 	python3 tests/code_coverage.py
@@ -257,6 +281,7 @@ pack:
 	rm -f $(BUILD_DIR)/patched 2>/dev/null
 	mkdir -p release
 	mkcramfs -e 0 -v $(BUILD_DIR) release/image-$(DATE)
+	scripts/pad_image.sh release/image-$(DATE)
 	ln -sf image-$(DATE) release/latest
 	@echo ""
 	@echo "=== BUILD DONE ==="
