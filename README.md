@@ -62,6 +62,12 @@ Both routes run on the same firmware and can share one MQTT broker.
   downloads and flash read-back, a hardware watchdog, health checks, Prometheus
   metrics and VDS address read/write.
 
+<p align="center">
+  <img src="docs/img/homeassistant.png" alt="The WiBox device page in Home Assistant" width="720"><br>
+  <sub>The WiBox in Home Assistant: door, cameras and snapshot on the main device;
+  settings on the SIP, Video and Maintenance sub-devices.</sub>
+</p>
+
 ## Quick Start
 
 1. **Download** the latest image on your computer:
