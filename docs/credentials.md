@@ -18,7 +18,7 @@ flash dump.
 | U-Boot | no password | no password, `bootdelay=1` | unchanged | `mtd1` environment | not recommended |
 | Linux `root` (telnet, SSH) | `root` / `qv2008` | `root` / `qv2008` (hash in the B013 rootfs verified) | `root` / `qv2008` (rootfs is not modified) | MD5-crypt hash in stock squashfs `/etc/passwd` (`mtd3`) | bind a custom `/mnt/mtd/passwd` (below) |
 | Sofia console login | `root` / `aszeno` (original guide) | `root` / `aszeno` reported by B013 users; our unit opened at a `root$` prompt without asking | Sofia only runs for the boot warmup, not on the console | vendor Sofia | n/a |
-| Telnet (TCP 23) | on (`telnetd &` in stock `/usr/run.sh`) | off (`#telnetd &`) | started at boot, stopped as soon as Dropbear starts | `/usr/run.sh` | n/a |
+| Telnet (TCP 23) | on (`telnetd &` in stock `/usr/run.sh`) | off (`#telnetd &`) | off; started only when Dropbear is missing or fails to start, or when `/mnt/mtd/telnet_enabled` exists | `/usr/run.sh` | create or remove `/mnt/mtd/telnet_enabled` |
 | SSH (TCP 22) | not available | not available | Dropbear, root password above | `/usr/run.sh`, host keys in `/mnt/mtd/dropbear/` | change the root password |
 | Provisioning AP | vendor app pairing | vendor app pairing | SSID `IDS7938XXXX`, WPA2 key = full 12-character Device ID from the label | `ap_start.sh`; ID read from `mtd6` offset `324` | not configurable |
 | Provisioning web page | n/a | n/a | `http://192.168.111.1/`, no login (only on the AP) | `/usr/www/wifi` | n/a |

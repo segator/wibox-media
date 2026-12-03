@@ -37,8 +37,10 @@ That is the bus working as designed; the same happens when a neighbour talks.
 Release is immediate (`STOP_CALL`) and the next call works straight away.
 
 In this fork the line is held only during an answered call, a short door-open
-or snapshot panel context, and, if you enable it, the RTSP line hold
-(`rtsp_intercom_line_enabled`, **off by default**). The RTSP audio backchannel
+or snapshot panel context, and, if you enable them, the street camera on demand
+(`camera/main/set`, at most `monitor_max_seconds` and released at the next
+ring) and the RTSP line hold (`rtsp_intercom_line_enabled`, **off by
+default**). The RTSP audio backchannel
 never opens the line. With the line hold enabled, the worst case is a dead
 doorbell for `rtsp_intercom_line_max_seconds`, once, after which the line stays
 released until every RTSP client has disconnected. That is why the line hold

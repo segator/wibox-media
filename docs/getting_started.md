@@ -156,6 +156,10 @@ Do not run this on the stock WiBox. Its `wget` cannot download GitHub HTTPS
 release assets. The next step transfers the already-downloaded image from your
 computer to the WiBox with `nc`.
 
+To install a fork's release, replace `segator/wibox-media` with the fork. To
+keep receiving its updates afterwards, see
+[Updates From A Fork](updates.md#updates-from-a-fork).
+
 To build locally instead:
 
 ```bash
@@ -274,12 +278,18 @@ Important options:
 sip_outgoing_call_enabled=1
 outgoing_call_target=sip:1000@192.168.0.31:5060
 mqtt_enabled=1
-mqtt_host=192.168.0.203
+mqtt_host=192.0.2.20
 mqtt_user=wibox
 mqtt_pass=change-me
 firmware_update_enabled=1
 prometheus_enabled=1
 ```
+
+The SIP settings above are for the SIP route (the WiBox calls a PBX or SIP
+client when someone rings). For Apple Home through Scrypted, outgoing SIP stays
+off and the Scrypted host is the allowed SIP peer; see
+[HomeKit Via Scrypted](homekit_scrypted.md#51-wibox). Most of these settings
+can also be changed later from Home Assistant.
 
 Fresh installations default to audio-only: `video_enabled=0` and
 `rtsp_enabled=0`. Enable video from Home Assistant when the doorphone has a

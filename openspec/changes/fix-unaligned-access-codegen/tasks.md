@@ -20,5 +20,7 @@
 - [x] 3.4 Hardware validation: the rebuilt Dropbear (same options as
   production, port 2222, run from `/tmp`) sends correct KEXINIT lists to
   OpenSSH and handles several commands per connection and 270 KB uploads.
-- [ ] 3.5 Hardware validation of the full release image after an explicitly
-  approved OTA install (SSH, daemon, cameras, doorbell, door).
+- [x] 3.5 Hardware validation of the full release image after an explicitly
+  approved OTA install (SSH, daemon, cameras, doorbell, door): v0.19.1
+  installed from Home Assistant. OpenSSH logs in, and the daemon, RTSP, SIP,
+  MQTT and Prometheus are up with health OK. The user confirmed the update.

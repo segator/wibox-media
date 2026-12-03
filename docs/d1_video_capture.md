@@ -56,7 +56,7 @@ bitstream, but the image content is not the real camera image.
 The standalone capture PoC has been removed. Use the daemon-local test API:
 
 ```sh
-echo 'VIDEO_TEST 192.168.0.183 4014 5' > /tmp/pipe_sip
+echo 'VIDEO_TEST 192.0.2.50 4014 5' > /tmp/pipe_sip
 ```
 
 Expected daemon behavior:
@@ -65,7 +65,7 @@ Expected daemon behavior:
 start panel call context
 initialize D1 video worker
 capture stream_id == 0 frames
-send RTP H.264 to 192.168.0.183:4014
+send RTP H.264 to 192.0.2.50:4014
 stop panel call context
 ```
 

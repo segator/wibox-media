@@ -89,9 +89,12 @@ any lines from optional `/mnt/mtd/crontab`:
 ```text
 15 3 * * 6   reboot                      # weekly, Saturday 03:15
 */10 * * * * /usr/bin/heartbeat.sh       # restart the Wi-Fi station manager if needed
-0 * * * *    ntpd -q -p pool.ntp.org
+0 * * * *    /sbin/ntpd -q -p pool.ntp.org   # hourly clock sync (cron's PATH lacks /sbin)
 * * * * *    dmesg -c | grep -v RTL871X >> /var/messages
 ```
+
+The clock is also synced once about 60 s after boot, when WiFi is up
+(`/sbin/ntpd -q -p pool.ntp.org` in the background from `run.sh`).
 
 ## Network Notes
 

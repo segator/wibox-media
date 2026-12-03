@@ -111,8 +111,10 @@ for one on purpose (Fermax "auto switch-on", `START_CALL`).
 | Talk-back reaches nobody | Talk-back comes out of the panel |
 
 In this fork the line opens for a ring that is answered (SIP established), the
-MQTT door-open panel context, a snapshot with panel context and the developer
-simulated DING (only with its opt-in setting).
+MQTT door-open panel context, a snapshot with panel context, the developer
+simulated DING (only with its opt-in setting) and the street camera on demand
+(`camera/main/set`, off by default, released after `monitor_max_seconds` or at
+the next ring).
 
 `rtsp_intercom_line_enabled` (**Video RTSP Viewers Open Intercom Line**) also opens
 it while RTSP clients are connected. It is **off by default**, because holding

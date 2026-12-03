@@ -188,6 +188,15 @@ SHA256SUMS
 
 The on-device updater consumes the release image and `MD5SUMS`.
 
+GitHub only starts the firmware workflow for a published release when the
+release was not created with `GITHUB_TOKEN`. Release Please uses the
+`RELEASE_PLEASE_TOKEN` secret when it exists, and `GITHUB_TOKEN` otherwise. In
+the second case, attach the image by running the firmware workflow on the tag:
+
+```sh
+gh workflow run firmware.yml --ref vX.Y.Z -f tag=vX.Y.Z -f upload_to_release=true
+```
+
 ## What Should Not Be Reintroduced
 
 The production image should not contain:

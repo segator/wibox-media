@@ -19,9 +19,11 @@ to send `START_CALL` after a confirmed local `STOP_CALL` or an incoming
 `HANG_UP_0`/`HANG_UP_1`.
 
 The physical ring snapshot path does not send `START_CALL` or `STOP_CALL`, so
-its configured snapshot delay is unchanged. A manual snapshot that needs to
-open the channel, or a simulated ding after a recent close, can be delayed by
-the remaining guard interval.
+its configured snapshot delay is unchanged. Every path that opens the line goes
+through the guard and can be delayed by the remaining interval: an answered SIP
+call, the MQTT door-open context, a manual snapshot, the street camera on
+demand, the RTSP line hold, the audio/video test commands and a simulated DING
+with its panel option.
 
 ## Hardware watchdog
 

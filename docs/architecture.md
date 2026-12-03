@@ -12,6 +12,8 @@ This is the current production shape of the custom WiBox image.
        -> GPIO and LED setup
        -> kernel modules
        -> Dropbear SSH
+       -> cron jobs (weekly reboot, WiFi heartbeat, hourly NTP)
+          and one NTP sync about 60 s after boot
        -> short Sofia warmup for video hardware
        -> WiFi mode selection
             -> station manager with bounded retry/backoff
@@ -156,24 +158,27 @@ Default base topic:
 wibox/<hostname>
 ```
 
-Primary entities:
+Discovery creates one main device and three sub-devices linked to it with
+`via_device`. Unique IDs and topics do not depend on the grouping.
 
 ```text
-button.open_door
-button.f1_function
-sensor.media_state
-sensor.firmware_version
-sensor.firmware_commit
-sensor.firmware_build_timestamp
-binary_sensor.door_unlocked
-sensor.wifi_rssi
-switch.video_enabled
-switch.rtsp_enabled
-binary_sensor.firmware_update_available
-sensor.firmware_update_version
-button.firmware_update_refresh
-button.firmware_update_install
+WiBox <id>              Open Door, F1 Function, Show Street Camera, Show Hall Camera
+                        (only when enabled), Take Snapshot, Snapshot image,
+                        Media State, Door Unlocked, Health
+WiBox <id> SIP          outgoing call (switch, target, timeout), incoming calls,
+                        allowed peers, ring guards, hang-up on door unlock
+                        (and delay), call forward
+WiBox <id> Video        video, RTSP, bitrate, backchannel, RTSP line hold, street
+                        and hall camera settings, status overlay, snapshot delay,
+                        audio silence recovery/reboot
+WiBox <id> Maintenance  firmware version/commit/build, update available/version/
+                        refresh/install/repository, reboot, WiFi RSSI, health
+                        detail, call ID, call and UART events, VDS address,
+                        developer controls
 ```
+
+Everything outside the main device is a `config` or `diagnostic` entity.
+[Getting Started](getting_started.md#9-home-assistant) has the full tables.
 
 `media_state` is the high-level state for automation:
 
