@@ -28,6 +28,12 @@ This is the preferred recovery path for a working custom firmware because the
 updater downloads over HTTPS, verifies `MD5SUMS`, writes through `/dev/mtd4`,
 verifies the flashed bytes, then reboots.
 
+Without SSH, Home Assistant's **Firmware Update Install** button (Maintenance
+device) runs the same updater. Use it, for example, on `acseven/wibox-media`
+v0.19.0, whose SSH server OpenSSH clients reject with `no matching cipher found.
+Their offer: ,hacha20-poly1305@openssh.com,...`. v0.19.1 fixes that
+([Development](development.md#base-build-image)).
+
 ## 2. Linux Shell With Network
 
 Use this when Linux boots far enough to provide a telnet/serial shell, but the
@@ -204,8 +210,8 @@ full partition length.
 The image must fit in `mtd4` (`0x00b10000`, 11,599,872 bytes). Release images
 are built to fit this partition and are padded with `0xff` to a 64 KiB multiple
 plus one spare 64 KiB block, so a `dd` to `/dev/mtdblock4` cannot lose the end
-of the filesystem (upstream issue #57). The on-device updater
-additionally rejects images above 11 MiB (`0x00b00000`).
+of the filesystem (upstream issue #57). The on-device updater rejects images
+larger than the partition and files that are not cramfs images.
 
 ## After Recovery
 

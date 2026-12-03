@@ -1,4 +1,7 @@
-# Testing strategy
+# Test Layers And Coverage
+
+See also [Testing Strategy](testing_strategy.md) for the CI gates and evidence
+levels.
 
 WiBox Media uses several test layers because a host runner cannot honestly
 reproduce the GK7102S analog front end, GADI drivers or MTD flash behavior.
@@ -28,22 +31,9 @@ make coverage
 
 The coverage runner uses GCC `gcov` line and branch instrumentation. Each listed
 production module has its own minimum, so a well-covered small module cannot
-hide a regression in another module. The initial gates are:
-
-| Module | Lines | Branches |
-|---|---:|---:|
-| `call_session.c` | 95% | 75% |
-| `config.c` | 90% | 65% |
-| `mqtt.c` | 65% | 35% |
-| `runtime_config.c` | 95% | 90% |
-| `uart_protocol.c` | 95% | 90% |
-| `sip_sdp.c` | 95% | 85% |
-| `intercom.c` | 90% | 80% |
-| `prometheus.c` | 75% | 55% |
-| `rtsp_stream.c` | 60% | 40% |
-| `audio_hw.c` | 85% | 70% |
-| `video_worker.c` | 95% | 85% |
-| `hardware_watchdog.c` | 75% | 55% |
+hide a regression in another module. The per-module line and branch floors are
+the `TARGETS` table in `tests/code_coverage.py`, which covers the daemon's state
+machines and parsers as well as `firmware_update.c` and the video worker.
 
 These are floors, not targets. New host-testable modules are added as their
 hardware boundaries are isolated. CI fails when coverage drops below a floor.

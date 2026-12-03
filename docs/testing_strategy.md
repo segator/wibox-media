@@ -1,4 +1,6 @@
-# Testing strategy
+# Testing Strategy
+
+See also [Test Layers And Coverage](testing.md).
 
 WiBox Media uses a layered test strategy because host CI cannot reproduce the
 GK7102S analog panel, Goke encoder or MTD character device faithfully.

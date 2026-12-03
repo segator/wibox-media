@@ -127,6 +127,10 @@ B013 `/usr`:
 | `data/config.lua`, `bin/lua/init.lua` | no Alexa option | `SupportAmazonAlexa` option |
 | `bin/interDebug`, `bin/e2prom_mac`, `tmp.lzma` | older build | newer build |
 
+The base's `run.sh` is not what runs on WiBox Media: the image installs its own
+`run.sh`, which starts telnet only as a fallback when Dropbear fails (see
+[Default Credentials](credentials.md)).
+
 All shared libraries (`libssl`, `libcrypto`, `libz`, `libnl`, `libfreetype`)
 and Wi-Fi tools are identical. The boot Sofia warmup therefore runs the 2019
 Sofia on the B013 kernel and rootfs; on the tested B013 unit this produced

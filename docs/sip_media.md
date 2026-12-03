@@ -24,12 +24,16 @@ Key options:
 
 ```ini
 sip_outgoing_call_enabled=1
+hangup_on_door_unlock=1
+hangup_on_door_unlock_delay_ms=0
 outgoing_call_target=sip:1000@192.168.0.31:5060
 outgoing_call_timeout=60
 sip_port=5060
 rtp_port=8000
 sip_incoming_calls_enabled=1
 sip_allowed_peers=auto
+sip_incoming_requires_ring_ms=0
+sip_incoming_block_after_hangup_ms=0
 
 video_enabled=0
 video_rtp_port=8002
@@ -38,6 +42,7 @@ video_bitrate_kbps=4096
 video_gop_n=25
 video_idr_interval=1
 video_brc_mode=0
+#video_h264_profile_level_id=42e01e
 video_rtsp_periodic_idr_ms=0
 video_recording_enabled=0
 video_recording_path=/tmp/wibox-last-call.h264
@@ -46,6 +51,14 @@ rtsp_enabled=0
 rtsp_port=8554
 rtsp_auth_user=
 rtsp_auth_pass=
+video_secondary_enabled=0
+video_secondary_max_ms=5000
+monitor_enabled=0
+monitor_max_seconds=20
+video_osd_status_enabled=0
+video_osd_connecting_ms=3000
+video_osd_text_idle=No call
+video_osd_text_connecting=Connecting camera…
 rtsp_intercom_line_enabled=0
 rtsp_intercom_line_max_seconds=180
 rtsp_backchannel_enabled=1
@@ -53,8 +66,7 @@ rtsp_backchannel_requires_line=1
 audio_silence_recovery_enabled=1
 audio_silence_reboot_enabled=0
 ring_snapshot_delay_ms=2000
-video_secondary_enabled=0
-video_secondary_max_ms=5000
+developer_simulated_ding_opens_panel=0
 
 serial_listener_enabled=1
 intercom_device=/dev/ttySGK1
@@ -83,6 +95,11 @@ audio_line_mute_ms=900
 
 Leave `mqtt_base_topic`, `mqtt_device_id` and `mqtt_device_name` empty unless
 you need stable custom names. The daemon derives them from the WiBox hostname.
+
+The default file (`src/sip_media/sip_media.conf.default`) lists every key with
+a comment. Most settings are also Home Assistant entities: a value set there is
+retained by the broker and wins over the file after each reconnect (see
+[Home Assistant / MQTT](#home-assistant--mqtt)).
 
 ## SIP And Media
 
@@ -122,6 +139,11 @@ the RTSP SDP has no `sprop-parameter-sets`, so clients learn SPS/PPS from the
 first IDR. Strict decoders, such as browsers using OpenH264, may reject the
 mismatch. The camera image is real only while the outside panel line is open
 (ring or `START_CALL`); otherwise the encoder sends a blue frame.
+
+A video peer can request a keyframe with RTCP PLI/FIR sent to
+`video_rtp_port + 1` (default UDP 8003) or with SIP INFO
+`application/media_control+xml` `picture_fast_update`. Requests are
+rate-limited to one IDR per 500 ms.
 
 ## Audio Tuning
 
@@ -349,8 +371,8 @@ Comma-separated tokens:
 | Token | Meaning |
 |-------|---------|
 | `auto` (default) | the IPv4 host of `outgoing_call_target` (your PBX), **only while outgoing SIP calls are enabled**; with `sip_outgoing_call_enabled=0` it matches no host |
-| `192.168.0.40` | one IPv4 address |
-| `192.168.0.0/24` | an IPv4 subnet |
+| `192.0.2.40` | one IPv4 address |
+| `198.51.100.0/24` | an IPv4 subnet |
 | `any` | every host (behaviour before this setting existed) |
 
 Examples:
@@ -359,7 +381,7 @@ Examples:
 # PBX only (default)
 sip_allowed_peers=auto
 # PBX plus a softphone subnet that calls the WiBox directly
-sip_allowed_peers=auto,192.168.0.0/24
+sip_allowed_peers=auto,198.51.100.0/24
 ```
 
 If `outgoing_call_target` uses a hostname, `auto` cannot be resolved; the daemon
@@ -367,9 +389,13 @@ then accepts every peer and logs a warning, so set explicit addresses.
 
 If the WiBox does not call out (`sip_outgoing_call_enabled=0`) and another host
 calls in, for example a talk-back server that calls the WiBox after a ring, list
-that host explicitly (`sip_allowed_peers=192.168.0.13`). With only `auto` and
+that host explicitly (`sip_allowed_peers=192.0.2.13`). With only `auto` and
 outgoing calls disabled every incoming call is rejected; the daemon logs a clear
-warning at startup, when either setting changes, and on each rejection.
+warning at startup, when either setting changes, and on each rejection. The
+warning can also appear once at start-up while Home Assistant replays its
+retained settings, when "outgoing off" arrives just before the peer list; the
+log line that follows (`MQTT sip_allowed_peers set to ...`) shows the value in
+use.
 
 Other rules:
 
@@ -407,14 +433,13 @@ an incoming attempt is cancelled before answer, the ring continues. With
 
 ### Hang-up after door unlock
 
-With `hangup_on_door_unlock=1`, an MQTT door unlock during a SIP call ends the
-call. `hangup_on_door_unlock_delay_ms` (HA number **Call Hang Up Delay After
-Door Unlock**, default `0` = immediately) keeps the call, and the visitor's video,
-for that long first. The delayed hang-up is skipped if that call already ended.
-- A video peer can request a keyframe with RTCP PLI/FIR sent to
-  `video_rtp_port + 1` (default UDP 8003) or with SIP INFO
-  `application/media_control+xml` `picture_fast_update`. Requests are
-  rate-limited to one IDR per 500 ms.
+With `hangup_on_door_unlock=1` (HA switch **Call Hang Up on Door Unlock**), a
+door unlock from MQTT (the **Open Door** button or `door/open/set`) during a
+SIP call ends the call. A DTMF `#` unlock does not.
+`hangup_on_door_unlock_delay_ms` (HA number **Call Hang Up Delay After Door
+Unlock**, default `0` = immediately, up to 30 s) keeps the call, and the
+visitor's video, for that long first. The delayed hang-up is skipped if that
+call already ended.
 
 ## Network Endpoints
 
@@ -747,7 +772,10 @@ wibox/<hostname>/video/osd_text_connecting/set = <UTF-8 text, max 32 characters>
 ## Home Assistant / MQTT
 
 The daemon publishes Home Assistant discovery using MQTT retained config
-messages.
+messages. The entities are grouped into the main **WiBox** device (door,
+cameras, call state, snapshot) and three linked sub-devices: **SIP**, **Video**
+and **Maintenance**. [Getting Started](getting_started.md#9-home-assistant)
+lists them.
 
 ![WiBox Home Assistant device](img/homeassistant.png)
 
@@ -762,38 +790,48 @@ Commands:
 ```text
 wibox/<hostname>/door/open/set = PRESS
 wibox/<hostname>/f1/trigger/set = PRESS
-wibox/<hostname>/camera/secondary/set = ON|PRESS|<ms>  (only with video_secondary_enabled=1)
+wibox/<hostname>/camera/main/set = ON|PRESS|OFF            (street camera on demand)
+wibox/<hostname>/camera/main/enabled/set = ON|OFF
+wibox/<hostname>/camera/main/max_seconds/set = 5..60
+wibox/<hostname>/camera/secondary/set = ON|PRESS|<ms>      (hall camera, only with video_secondary_enabled=1)
 wibox/<hostname>/camera/secondary/enabled/set = ON|OFF
 wibox/<hostname>/camera/secondary/max_ms/set = 1000..15000
-wibox/<hostname>/call/hangup_on_door_unlock/set = ON|OFF
-wibox/<hostname>/system/reboot/set = PRESS
-wibox/<hostname>/developer/mode/set = ON|OFF
-wibox/<hostname>/developer/simulate_ding/set = PRESS
 wibox/<hostname>/snapshot/take/set = PRESS
 wibox/<hostname>/snapshot/ring_delay_ms/set = 0..5000
 wibox/<hostname>/video/enabled/set = ON|OFF
-wibox/<hostname>/rtsp/enabled/set = ON|OFF
 wibox/<hostname>/video/bitrate_kbps/set = 512..4096
-wibox/<hostname>/call/timeout_seconds/set = 10..120
-wibox/<hostname>/call/hangup_on_door_unlock/set = ON|OFF
-wibox/<hostname>/call/hangup_on_door_unlock_delay_ms/set = 0..30000
-wibox/<hostname>/sip/allowed_peers/set = auto|any|A.B.C.D|A.B.C.D/N,...
-wibox/<hostname>/sip/incoming_enabled/set = ON|OFF
-wibox/<hostname>/sip/incoming_requires_ring_ms/set = 0..600000
-wibox/<hostname>/sip/incoming_block_after_hangup_ms/set = 0..60000
-wibox/<hostname>/developer/simulated_ding_opens_panel/set = ON|OFF
-wibox/<hostname>/call_forward/enabled/set = ON|OFF
+wibox/<hostname>/video/osd_status_enabled/set = ON|OFF
+wibox/<hostname>/video/osd_connecting_ms/set = 0..15000
+wibox/<hostname>/video/osd_text_idle/set = <UTF-8 text, max 32 characters>
+wibox/<hostname>/video/osd_text_connecting/set = <UTF-8 text, max 32 characters>
+wibox/<hostname>/rtsp/enabled/set = ON|OFF
 wibox/<hostname>/rtsp/intercom_line_enabled/set = ON|OFF
 wibox/<hostname>/rtsp/intercom_line_max_seconds/set = 0..3600
 wibox/<hostname>/rtsp/backchannel_enabled/set = ON|OFF
 wibox/<hostname>/rtsp/backchannel_requires_line/set = ON|OFF
+wibox/<hostname>/call/outgoing_enabled/set = ON|OFF
+wibox/<hostname>/call/target_uri/set = sip:<user>@<host>[:<port>]
+wibox/<hostname>/call/timeout_seconds/set = 10..120
+wibox/<hostname>/call/hangup_on_door_unlock/set = ON|OFF
+wibox/<hostname>/call/hangup_on_door_unlock_delay_ms/set = 0..30000
+wibox/<hostname>/call_forward/enabled/set = ON|OFF
+wibox/<hostname>/sip/allowed_peers/set = auto|any|A.B.C.D|A.B.C.D/N,...
+wibox/<hostname>/sip/incoming_enabled/set = ON|OFF
+wibox/<hostname>/sip/incoming_requires_ring_ms/set = 0..600000
+wibox/<hostname>/sip/incoming_block_after_hangup_ms/set = 0..60000
 wibox/<hostname>/health/audio_silence_recovery/set = ON|OFF
 wibox/<hostname>/health/audio_silence_reboot/set = ON|OFF
 wibox/<hostname>/vds/address/read/set = PRESS              (not retained)
 wibox/<hostname>/vds/address/write_armed/set = ON|OFF      (not retained)
 wibox/<hostname>/vds/address/write/set = 0..249            (not retained)
+wibox/<hostname>/system/reboot/set = PRESS
+wibox/<hostname>/developer/mode/set = ON|OFF
+wibox/<hostname>/developer/simulate_ding/set = PRESS                (developer mode only)
+wibox/<hostname>/developer/simulate_handset_answered/set = PRESS    (developer mode only)
+wibox/<hostname>/developer/simulated_ding_opens_panel/set = ON|OFF
 wibox/<hostname>/firmware/update/check/set = PRESS
 wibox/<hostname>/firmware/update/install/set = PRESS
+wibox/<hostname>/firmware/update/repo/set = <owner>/<repo>
 ```
 
 Settings changed from Home Assistant are sent as retained `.../set` commands,
@@ -805,10 +843,15 @@ this fix `call/hangup_on_door_unlock/set` was not, so that switch did nothing).
 State topics:
 
 ```text
-wibox/<hostname>/media/state
+wibox/<hostname>/media/state                   (idle|ringing|established)
 wibox/<hostname>/call/id
-wibox/<hostname>/call/event
-wibox/<hostname>/door/unlocked
+wibox/<hostname>/call/event                    (JSON, not retained)
+wibox/<hostname>/uart/event                    (JSON, not retained)
+wibox/<hostname>/door/unlocked                 (ON, then OFF)
+wibox/<hostname>/camera/main/state
+wibox/<hostname>/camera/main/reason
+wibox/<hostname>/camera/main/enabled
+wibox/<hostname>/camera/main/max_seconds
 wibox/<hostname>/camera/secondary
 wibox/<hostname>/camera/secondary/reason
 wibox/<hostname>/camera/secondary/enabled
@@ -817,26 +860,45 @@ wibox/<hostname>/snapshot/image
 wibox/<hostname>/snapshot/take/availability
 wibox/<hostname>/snapshot/ring_delay_ms
 wibox/<hostname>/video/enabled
-wibox/<hostname>/rtsp/enabled
 wibox/<hostname>/video/bitrate_kbps
-wibox/<hostname>/call/timeout_seconds
-wibox/<hostname>/call_forward/enabled
+wibox/<hostname>/video/osd_status_enabled
+wibox/<hostname>/video/osd_connecting_ms
+wibox/<hostname>/video/osd_text_idle
+wibox/<hostname>/video/osd_text_connecting
+wibox/<hostname>/rtsp/enabled
 wibox/<hostname>/rtsp/intercom_line_enabled
 wibox/<hostname>/rtsp/intercom_line_max_seconds
 wibox/<hostname>/rtsp/backchannel_enabled
 wibox/<hostname>/rtsp/backchannel_requires_line
+wibox/<hostname>/call/outgoing_enabled
+wibox/<hostname>/call/outgoing_config/availability   (online while outgoing calls are enabled)
+wibox/<hostname>/call/target_uri
+wibox/<hostname>/call/timeout_seconds
+wibox/<hostname>/call/hangup_on_door_unlock
+wibox/<hostname>/call/hangup_on_door_unlock_delay_ms
+wibox/<hostname>/call_forward/enabled
+wibox/<hostname>/sip/allowed_peers
+wibox/<hostname>/sip/incoming_enabled
+wibox/<hostname>/sip/incoming_requires_ring_ms
+wibox/<hostname>/sip/incoming_block_after_hangup_ms
 wibox/<hostname>/health/audio_silence_recovery
 wibox/<hostname>/health/audio_silence_reboot
 wibox/<hostname>/health/state                  (OK|PROBLEM)
 wibox/<hostname>/health/detail
 wibox/<hostname>/vds/address                   (last FB 18 report, 250 = none)
 wibox/<hostname>/vds/address/write_armed
+wibox/<hostname>/developer/mode
+wibox/<hostname>/developer/simulated_ding_opens_panel
+wibox/<hostname>/developer/simulate_ding/availability
+wibox/<hostname>/developer/simulate_handset_answered/availability
+wibox/<hostname>/system/reboot/availability
 wibox/<hostname>/wifi/rssi
 wibox/<hostname>/firmware/version
 wibox/<hostname>/firmware/commit
 wibox/<hostname>/firmware/build_timestamp
 wibox/<hostname>/firmware/update/available
 wibox/<hostname>/firmware/update/version
+wibox/<hostname>/firmware/update/repo
 wibox/<hostname>/firmware/update/install/availability
 ```
 
@@ -1030,14 +1092,17 @@ Examples:
 echo DING > /tmp/pipe_sip
 echo 'UART FB 11 00 1C' > /tmp/pipe_sip
 echo 'UART FB 19 00 24' > /tmp/pipe_sip
-echo 'AUDIO_TEST 192.168.0.183 4012 5' > /tmp/pipe_sip
-echo 'VIDEO_TEST 192.168.0.183 4014 5' > /tmp/pipe_sip
+echo 'AUDIO_TEST 192.0.2.50 4012 5' > /tmp/pipe_sip
+echo 'VIDEO_TEST 192.0.2.50 4014 5' > /tmp/pipe_sip
 ```
 
-`DING` simulates a doorbell from the local control pipe. It triggers the same
-outgoing SIP call flow as a panel ring and also starts the automatic ring
-snapshot with a temporary panel context, because no physical panel press exists
-to open the analog video path for the simulated event.
+`DING` simulates a doorbell from the local control pipe. It runs the same ring
+path as a panel ring (`media/state`, outgoing SIP call, ring snapshot,
+timeout) but, by default, does not send `START_CALL`: on a real building that
+occupies the shared line and turns the panel camera on with nobody there.
+Without an open line the ring snapshot shows the blue idle picture. Set
+`developer_simulated_ding_opens_panel=1` to open the panel context as well, for
+example on a bench.
 
 `UART ...` injects a four-byte serial frame into the same handler used by
 `/dev/ttySGK1`. For example, `UART FB 11 00 1C` follows the exact

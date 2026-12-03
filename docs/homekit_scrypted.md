@@ -107,7 +107,9 @@ panel as PCMA RTP. Panel audio keeps flowing through the RTSP audio track.
 
 ### WiBox
 
-- `wibox-media` **v0.18.1** or later (tested with v0.18.1).
+- `wibox-media` **v0.19.0** or later (tested with v0.19.1). The SIP scoping and
+  ring guards, the hall and street camera commands and the status overlay
+  used below first appeared in v0.19.0.
 - MQTT configured and connected to a broker (see [Runtime](sip_media.md#home-assistant--mqtt)).
 - These settings, from Home Assistant switches, retained MQTT
   (`wibox/<device-id>/.../set`) or `/mnt/mtd/sip_media.conf`:
@@ -165,10 +167,10 @@ Example layout, with the WiBox isolated on an IoT VLAN:
 
 | Host | Example address | VLAN |
 |---|---|---|
-| Scrypted | `192.168.10.13` | servers |
-| MQTT broker | `192.168.10.15` | servers |
-| WiBox | `192.168.30.50` | IoT |
-| Apple home hub, iPhones | `192.168.20.x` | trusted |
+| Scrypted | `192.0.2.10` | servers |
+| MQTT broker | `192.0.2.20` | servers |
+| WiBox | `203.0.113.50` | IoT |
+| Apple home hub, iPhones | `198.51.100.x` | trusted |
 
 Rules (allow, with return traffic for established flows):
 
@@ -212,7 +214,11 @@ WiBox MQTT id, as in `wibox/<device-id>/media/state`).
 
 3. Restart the daemon and check `auth=1` in the log (see [Requirements](#wibox)).
 4. Turn `SIP Outgoing Call Enabled` OFF (`wibox/<device-id>/call/outgoing_enabled/set` = `OFF`, retained).
-5. If you will use the plugin's door-unlock delay (5.6), turn `Call Hang Up on Door Unlock`
+5. Set `SIP Allowed Peers` to `<scrypted-ip>`, `SIP Incoming Requires Ring Within`
+   to `90000` and `SIP Incoming Blocked After Hang-up` to `10000` (SIP device in
+   Home Assistant). Without the peer, the WiBox answers Scrypted's talk-back calls
+   with `403`.
+6. If you will use the plugin's door-unlock delay (5.7), turn `Call Hang Up on Door Unlock`
    OFF (`wibox/<device-id>/call/hangup_on_door_unlock/set` = `OFF`, retained).
 
 Expected: an RTSP client sees a **blue** image while nobody is at the door.
@@ -393,8 +399,12 @@ never calls the WiBox.
 
 Door-unlock hang-up: when the lock reports `Unlocked` during a talk session, the
 plugin keeps the call for **Hang Up After Door Unlock** seconds (so you see the
-visitor go in), then hangs up and frees the line. This needs the WiBox
-`Call Hang Up on Door Unlock` switch OFF; with it ON, the WiBox hangs up at once.
+visitor go in), then hangs up and frees the line. Turn the WiBox
+`Call Hang Up on Door Unlock` switch OFF for this. With it ON, the WiBox ends the
+call itself after `Call Hang Up Delay After Door Unlock` (`0` = at once). That
+firmware delay applies to MQTT unlocks, which include the HomeKit lock (it
+publishes `door/open/set`), so it can replace the plugin delay when you do not use
+the hall camera step ([9](#9-hall-camera-experimental)).
 
 See the [plugin README](../integrations/scrypted-wibox/README.md) for every setting.
 
@@ -455,7 +465,10 @@ only when:
 - the plugin's SIP call is answered (talk-back after a ring);
 - a manual snapshot (`Take Snapshot`) or `AUDIO_TEST` / `VIDEO_TEST` runs;
 - the simulated `DING` runs with `developer_simulated_ding_opens_panel=1`
-  (off by default since this change).
+  (off by default);
+- the street camera is requested on demand ([10](#10-street-camera-on-demand)),
+  for a bounded time;
+- the opt-in RTSP line hold is on (keep it off with Scrypted, see above).
 
 Keep it that way: do not disable the ring guard, and do not automate snapshots or
 simulated rings. A real ring snapshot does not open the line.
@@ -502,10 +515,10 @@ and the Home app shows a doorbell notification (with a blue snapshot, since the
 panel is not sending video).
 
 **Do not use the simulated `DING`** (`echo DING > /tmp/pipe_sip` or the developer
-`Developer Simulate Ding` button) for routine tests on older firmware. It
-deliberately sends `START_CALL` to open the panel context, which occupies the
-shared line and keeps the panel camera on for a while. With this firmware it no
-longer does, unless **Developer Simulated DING Opens Panel** is ON.
+`Developer Simulate Ding` button) for routine tests on firmware before v0.19.0.
+There it sends `START_CALL` to open the panel context, which occupies the shared
+line and keeps the panel camera on for a while. From v0.19.0 it only does that
+when **Developer Simulated DING Opens Panel** is ON.
 
 Talk-back cannot be tested this way unless the ring guard sees the ring, and it
 then opens the real line. Test it at a real ring.
@@ -580,8 +593,9 @@ Scrypted logs:
   host.
 - **SIP has no authentication.** Anyone who can reach UDP 5060 can call the WiBox,
   and an answered call opens the building line. Allow UDP 5060 and 8000 only from
-  the Scrypted host. When the firmware provides `sip_allowed_peers`, set it to the
-  Scrypted host IP.
+  the Scrypted host, and set `SIP Allowed Peers` to the Scrypted host IP: the
+  WiBox then answers `403` to every other host
+  ([SIP Peer Scoping](sip_media.md#sip-peer-scoping)).
 - **MQTT**: use a dedicated, non-administrator broker account for Scrypted and
   another for the WiBox. Anyone who can publish `door/open/set` can open the door;
   restrict broker ACLs if your broker supports them.
@@ -594,18 +608,110 @@ Scrypted logs:
 
 Some buildings have a second (hall) camera on the same line. When the indoor
 monitor shows it, the WiBox already captures it, so it appears in the same
-HomeKit live view without extra setup. Where the hall camera is a video
-switcher on the F1 auxiliary output, the WiBox can show it during an open call
-with the `Show Hall Camera` button (F1 on for `video_secondary_max_ms`, then
-off); see `docs/sip_media.md`. Channel 2 (`PANEL2`, frame `FB 14 11 30`) is not
-the hall camera and ends an open call; the daemon never sends it.
+HomeKit live view without extra setup.
+
+Where the hall camera is a video switcher on the F1 auxiliary output, the WiBox
+can switch to it itself. Turn on `Hall Camera Enabled (experimental)` (Video
+device in Home Assistant). Then `camera/secondary/set` = `PRESS` turns F1 on for
+`Hall Camera Duration` (default 5 s) and back off. It works only while the line
+is already open (a talk-back call or a street camera hold); otherwise the
+firmware refuses it and nothing reaches the line. Check your installation with
+the [validation test](sip_media.md#validation-test) first: on some buildings F1
+drives a light, a lift or another door instead. Channel 2 (`PANEL2`, frame
+`FB 14 11 30`) is not the hall camera and ends an open call; the daemon never
+sends it.
+
+### Hall Camera Switch
+
+1. MQTT plugin → Add MQTT Device → `empty-script.ts`, for example
+   `Hall Camera`. General: the same Subscription URL and credentials as the
+   ring sensor.
+2. Script:
+
+   ```js
+   // Hall camera: switch -> camera/secondary/set, state <- camera/secondary.
+   device.on = false;
+
+   mqtt.subscribe({
+     'camera/secondary': value => {
+       device.on = value.text === 'ON';
+     },
+   });
+
+   mqtt.handleTypes(ScryptedInterface.OnOff);
+
+   export default {
+     async turnOn() {
+       await mqtt.publish('camera/secondary/set', 'PRESS');   // refused unless the line is open
+     },
+     async turnOff() {
+       device.on = false;   // the WiBox switches back by itself after Hall Camera Duration
+     },
+   };
+   ```
+
+3. Edit → **Type = Switch** → Extensions → HomeKit on (bridge mode is fine) →
+   restart the MQTT and HomeKit plugins. Put it in the same room as the doorbell.
+
+During a talk-back call, turn it on from the live view's nearby accessories. It
+turns off by itself when the WiBox switches back (`camera/secondary` `OFF`, reason
+`reverted`).
+
+### Show The Hall After Opening The Door
+
+To watch the visitor go in, and then see the hall, in the same live view: the
+lock opens the door, shows the hall camera 5 s later, and the plugin hangs up
+after both.
+
+1. Replace the door lock script (5.6) with:
+
+   ```js
+   // Street door lock + hall camera: unlock -> door/open/set, hall camera 5 s later.
+   device.lockState = 'Locked';
+   let relock, hall;
+
+   function showUnlocked() {
+     device.lockState = 'Unlocked';
+     clearTimeout(relock);
+     relock = setTimeout(() => device.lockState = 'Locked', 3000);
+   }
+
+   mqtt.subscribe({
+     'door/unlocked': value => {
+       if (value.text === 'ON') showUnlocked();
+     },
+   });
+
+   mqtt.handleTypes(ScryptedInterface.Lock);
+
+   export default {
+     async unlock() {
+       await mqtt.publish('door/open/set', 'PRESS');
+       showUnlocked();
+       clearTimeout(hall);
+       hall = setTimeout(() => mqtt.publish('camera/secondary/set', 'PRESS'), 5000);
+     },
+     async lock() {
+       device.lockState = 'Locked';
+     },
+   };
+   ```
+
+2. Doorbell camera → WiBox Intercom → **Hang Up After Door Unlock** = `11` s
+   (5 s street, 5 s hall, 1 s margin).
+3. WiBox: `Call Hang Up on Door Unlock` OFF, so the firmware does not end the
+   call first.
+
+If no call is open when the door opens (for example, opened from Home without
+talking), the hall request is refused and nothing happens on the line.
 
 ## 10. Street Camera On Demand
 
 HomeKit only shows the panel image while the VDS line is open. To look at the
 street without a ring, turn on `Street Camera On Demand Enabled` in Home
 Assistant (or `monitor_enabled=1`) and add a switch that drives
-`camera/main/set`. The WiBox opens the line for `monitor_max_seconds` (default
+`camera/main/set`. The Home Assistant **Show Street Camera** button sends
+`PRESS` to the same topic, with the same effect as `ON`. The WiBox opens the line for `monitor_max_seconds` (default
 20 s, 5-60) and closes it itself; the switch follows `camera/main/state`, so it
 turns off on its own when the hold ends (timeout, ring, hang-up, SIP call).
 
