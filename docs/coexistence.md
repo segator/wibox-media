@@ -36,7 +36,7 @@ That is the bus working as designed; the same happens when a neighbour talks.
 
 Release is immediate (`STOP_CALL`) and the next call works straight away.
 
-In this fork the line is held only during an answered call, a short door-open
+In WiBox Media the line is held only during an answered call, a short door-open
 or snapshot panel context, and, if you enable them, the street camera on demand
 (`camera/main/set`, at most `monitor_max_seconds` and released at the next
 ring) and the RTSP line hold (`rtsp_intercom_line_enabled`, **off by

@@ -73,11 +73,11 @@ Both routes run on the same firmware and can share one MQTT broker.
 1. **Download** the latest image on your computer:
 
    <!-- x-release-please-start-version -->
-   [v0.19.1](https://github.com/segator/wibox-media/releases/latest) <!-- x-release-please-version -->
+   [v0.18.1](https://github.com/segator/wibox-media/releases/latest) <!-- x-release-please-version -->
    <!-- x-release-please-end -->
 
    ```bash
-   VERSION="v0.19.1"  # x-release-please-version
+   VERSION="v0.18.1"  # x-release-please-version
    wget -O wibox-media.img "https://github.com/segator/wibox-media/releases/download/${VERSION}/wibox-media-${VERSION}.img"
    ```
 

@@ -14,8 +14,8 @@
 # Tag_CPU_unaligned_access: v6); gcc 4.6.1 never did. On the GK7102S
 # (ARM1176, kernel 3.4.43-gk) code built that way intermittently corrupts the
 # bytes next to an unaligned store, without any alignment fault. Firmware
-# v0.19.0 shipped a Dropbear whose KEXINIT cipher list arrived garbled, so SSH
-# was unusable. scripts/verify_image.sh rejects any ELF file carrying the
+# A build made without it shipped a Dropbear whose KEXINIT cipher list arrived
+# garbled, so SSH was unusable. scripts/verify_image.sh rejects any ELF file carrying the
 # attribute.
 set -eu
 tool=$(basename "$0")

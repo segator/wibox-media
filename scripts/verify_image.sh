@@ -147,8 +147,8 @@ require_absent "sbin/dropbearconvert"
 
 # gcc >= 4.7 emits unaligned accesses for ARMv6K unless -mno-unaligned-access
 # is given (the build image's compiler wrapper passes it). On the GK7102S they
-# intermittently corrupt neighbouring bytes; v0.19.0 shipped a Dropbear with a
-# garbled KEXINIT. Stock binaries never carry the attribute.
+# intermittently corrupt neighbouring bytes; a build without the flag shipped a
+# Dropbear with a garbled KEXINIT. Stock binaries never carry the attribute.
 echo "[*] Checking ELF files for unaligned-access code"
 UNALIGNED=$(docker_root_sh "cd '/build/${ROOT}' && find . -type f -exec sh -c 'for f; do arm-goke-linux-uclibcgnueabi-readelf -A \"\$f\" 2>/dev/null | grep -q Tag_CPU_unaligned_access && echo \"\$f\"; done; true' sh {} +")
 if [ -n "${UNALIGNED}" ]; then

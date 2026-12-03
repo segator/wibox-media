@@ -107,7 +107,7 @@ panel as PCMA RTP. Panel audio keeps flowing through the RTSP audio track.
 
 ### WiBox
 
-- `wibox-media` **v0.19.0** or later (tested with v0.19.1). The SIP scoping and
+- `wibox-media` **v0.19.0** or later. The SIP scoping and
   ring guards, the hall and street camera commands and the status overlay
   used below first appeared in v0.19.0.
 - MQTT configured and connected to a broker (see [Runtime](sip_media.md#home-assistant--mqtt)).

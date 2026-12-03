@@ -29,10 +29,7 @@ updater downloads over HTTPS, verifies `MD5SUMS`, writes through `/dev/mtd4`,
 verifies the flashed bytes, then reboots.
 
 Without SSH, Home Assistant's **Firmware Update Install** button (Maintenance
-device) runs the same updater. Use it, for example, on `acseven/wibox-media`
-v0.19.0, whose SSH server OpenSSH clients reject with `no matching cipher found.
-Their offer: ,hacha20-poly1305@openssh.com,...`. v0.19.1 fixes that
-([Development](development.md#base-build-image)).
+device) runs the same updater.
 
 ## 2. Linux Shell With Network
 

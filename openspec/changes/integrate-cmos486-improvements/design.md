@@ -24,7 +24,7 @@ call. It is audible during calls that already passed `sip_allowed_peers`,
 
 Imported from cmos486 8ee1a74 and default-off here, because a held line makes
 the panel answer a doorbell press with a busy tone and the call never happens
-(`docs/coexistence.md`), and this fork's deployments keep RTSP open 24/7
+(`docs/coexistence.md`), and deployments of this project keep RTSP open 24/7
 (Scrypted). Disabling it from Home Assistant releases a line it holds.
 
 ## VDS address

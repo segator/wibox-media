@@ -18,7 +18,7 @@ environment needed for compatible cramfs/zlib behavior.
 `BASE_IMAGE`:
 
 ```bash
-docker build --build-arg BASE_IMAGE=ghcr.io/acseven/wibox-build:latest \
+docker build --build-arg BASE_IMAGE=ghcr.io/<owner>/wibox-build:latest \
   -t wibox-build-tool:latest .
 ```
 
@@ -54,7 +54,7 @@ unaligned word and halfword loads and stores (ELF attribute
 `Tag_CPU_unaligned_access: v6`). gcc 4.6.1, the vendor compiler, never
 generates them. On the GK7102S (ARM1176, kernel `3.4.43-gk`) such code
 intermittently corrupts the bytes next to an unaligned store. The kernel logs
-no alignment fault. Firmware v0.19.0 was built without the flag: its Dropbear
+no alignment fault. In a firmware build made without the flag, Dropbear
 sent a server-to-client cipher list starting with `,hacha20-poly1305` instead
 of `chacha20-poly1305`, and OpenSSH clients refused to connect. The same
 Dropbear source and options, rebuilt with the flag, worked on the device. A

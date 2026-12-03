@@ -70,7 +70,7 @@ RUN set -eu; \
 FROM base
 ARG CROSS=arm-goke-linux-uclibcgnueabi
 ARG PJSIP_VERSION=2.11.1
-LABEL org.opencontainers.image.source="https://github.com/acseven/wibox-media" \
+LABEL org.opencontainers.image.source="https://github.com/segator/wibox-media" \
       org.opencontainers.image.description="WiBox firmware base build image (public toolchain + PJSIP 2.11.1)" \
       org.opencontainers.image.licenses="GPL-3.0-or-later"
 COPY --from=pjsip /opt/pjproject-${PJSIP_VERSION} /opt/pjproject-${PJSIP_VERSION}

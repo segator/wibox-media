@@ -3,8 +3,8 @@
 > Adapted from [`cmos486/wibox-media`](https://github.com/cmos486/wibox-media)
 > (`docs/vds-bus.md`, GPL-3.0). The findings come from their bench built from
 > a real Fermax installation (Citiline panel, original indoor monitor and a
-> WiBox on the same wires). The procedures below were changed to match this
-> fork: the RTSP line hold is off by default and writing the VDS address needs
+> WiBox on the same wires). The procedures below were changed to match WiBox
+> Media: the RTSP line hold is off by default and writing the VDS address needs
 > an explicit arm in Home Assistant.
 
 Read this before installing the firmware in a flat that people use every day.
@@ -110,7 +110,7 @@ for one on purpose (Fermax "auto switch-on", `START_CALL`).
 | Faint hiss, about -44 dBFS | Panel audio, over 100x louder |
 | Talk-back reaches nobody | Talk-back comes out of the panel |
 
-In this fork the line opens for a ring that is answered (SIP established), the
+In WiBox Media the line opens for a ring that is answered (SIP established), the
 MQTT door-open panel context, a snapshot with panel context, the developer
 simulated DING (only with its opt-in setting) and the street camera on demand
 (`camera/main/set`, off by default, released after `monitor_max_seconds` or at

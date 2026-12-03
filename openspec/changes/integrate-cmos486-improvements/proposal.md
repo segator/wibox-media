@@ -5,7 +5,7 @@
 [cmos486/wibox-media](https://github.com/cmos486/wibox-media) (branch
 `custom`, GPL-3.0 like upstream) carries go2rtc two-way audio, RTSP interop
 fixes, a deep-review batch of correctness fixes, VDS address handling and an
-audio-capture health check. Bring the parts that fit this fork without
+audio-capture health check. Bring the parts that fit this project without
 changing its core rule: **the building line is never opened without a ring or
 call unless the user explicitly opts in.**
 
@@ -37,7 +37,7 @@ call unless the user explicitly opts in.**
 ## Non-goals
 
 - cmos486's OTA/release scripts, build instructions and private-path tooling.
-- The scheduled-reboot/timezone/NTP maintenance change (this fork already has
+- The scheduled-reboot/timezone/NTP maintenance change (this project already has
   `/mnt/mtd/reboot_schedule`); possible follow-up.
 - Factory-mode boot of the stock firmware (see design.md).
 - Any default that opens the building line without a ring or call.

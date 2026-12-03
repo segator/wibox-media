@@ -13,7 +13,7 @@
 ## 3. Verification
 
 - [x] 3.1 `make verify-image` rejects any image ELF file with
-  `Tag_CPU_unaligned_access` (checked against the v0.19.0 and v0.18.1 images).
+  `Tag_CPU_unaligned_access` (checked against an affected build and the v0.18.1 image).
 - [x] 3.2 `make verify-abi` rejects the daemon or updater when built with
   unaligned access.
 - [x] 3.3 The runtime contract test requires the wrapper flag and both checks.
@@ -21,6 +21,6 @@
   production, port 2222, run from `/tmp`) sends correct KEXINIT lists to
   OpenSSH and handles several commands per connection and 270 KB uploads.
 - [x] 3.5 Hardware validation of the full release image after an explicitly
-  approved OTA install (SSH, daemon, cameras, doorbell, door): v0.19.1
-  installed from Home Assistant. OpenSSH logs in, and the daemon, RTSP, SIP,
+  approved OTA install (SSH, daemon, cameras, doorbell, door): the fixed
+  build installed from Home Assistant. OpenSSH logs in, and the daemon, RTSP, SIP,
   MQTT and Prometheus are up with health OK. The user confirmed the update.

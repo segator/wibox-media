@@ -12,7 +12,7 @@ The public toolchain (gcc 4.9.4) allows unaligned word and halfword accesses
 for ARMv6 by default (`-munaligned-access`). The vendor toolchain (gcc 4.6.1)
 does not. On the device (ARM1176, kernel `3.4.43-gk`), code built this way
 intermittently corrupts the bytes next to an unaligned store, and the kernel
-logs no alignment fault. In firmware v0.19.0, Dropbear sent its
+logs no alignment fault. In a build made without the flag, Dropbear sent its
 server-to-client cipher list as `,hacha20-poly1305@openssh.com,...`, so OpenSSH
 clients could not connect. The same Dropbear source and options, rebuilt with
 `-mno-unaligned-access`, worked on the device. A replay of Dropbear's buffer
