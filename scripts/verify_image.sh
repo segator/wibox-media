@@ -23,6 +23,9 @@ if [ ! -x "${LOCAL_BIN}" ]; then
   exit 1
 fi
 
+# Size limit, cramfs magic/superblock and #57 padding (no Docker needed).
+"$(dirname "$0")/check_image_header.sh" --require-padding "${IMAGE}"
+
 docker_root_sh "rm -rf '/build/${ROOT}'"
 
 echo "[*] Extracting ${IMAGE}"
@@ -48,6 +51,7 @@ require_absent() {
 require_file "bin/wibox-media-daemon"
 require_file "bin/firmware_update"
 require_file "bin/app_watchdog.sh"
+require_file "bin/reboot_schedule.sh"
 require_file "etc/sip_media.conf.default"
 require_file "etc/wibox-release"
 require_file "run.sh"
@@ -140,6 +144,18 @@ require_absent "bin/sofia_trace"
 require_absent "bin/firmware_update.sh"
 require_absent "bin/update_firmware.sh"
 require_absent "sbin/dropbearconvert"
+
+# gcc >= 4.7 emits unaligned accesses for ARMv6K unless -mno-unaligned-access
+# is given (the build image's compiler wrapper passes it). On the GK7102S they
+# intermittently corrupt neighbouring bytes; a build without the flag shipped a
+# Dropbear with a garbled KEXINIT. Stock binaries never carry the attribute.
+echo "[*] Checking ELF files for unaligned-access code"
+UNALIGNED=$(docker_root_sh "cd '/build/${ROOT}' && find . -type f -exec sh -c 'for f; do arm-goke-linux-uclibcgnueabi-readelf -A \"\$f\" 2>/dev/null | grep -q Tag_CPU_unaligned_access && echo \"\$f\"; done; true' sh {} +")
+if [ -n "${UNALIGNED}" ]; then
+  echo "[!] ELF files built with unaligned access (Tag_CPU_unaligned_access); rebuild with -mno-unaligned-access:" >&2
+  echo "${UNALIGNED}" >&2
+  exit 11
+fi
 
 echo "[*] Firmware image OK: ${IMAGE}"
 echo "    daemon_md5=${IMAGE_MD5}"

@@ -18,7 +18,9 @@ static const uart_code_def_t uart_codes[] = {
     {UART_CODE_MCU_STATE_0,     "MCU_STATE_0",     "mcu_state_0",     {0xFB, 0x16, 0x00, 0x21}},
     {UART_CODE_MCU_STATE_1,     "MCU_STATE_1",     "mcu_state_1",     {0xFB, 0x16, 0x01, 0x22}},
     {UART_CODE_CMD_DOWN_LONG_1, "CMD_DOWN_LONG_1", "cmd_down_long_1", {0xFB, 0x24, 0x01, 0x30}},
-    {UART_CODE_CMD_DOWN_LONG_2, "CMD_DOWN_LONG_2", "cmd_down_long_2", {0xFB, 0x24, 0x02, 0x31}}
+    {UART_CODE_CMD_DOWN_LONG_2, "CMD_DOWN_LONG_2", "cmd_down_long_2", {0xFB, 0x24, 0x02, 0x31}},
+    /* Channel 2 open (PANEL2). Logged only; never sent by the daemon. */
+    {UART_CODE_START_CALL_PANEL2, "START_CALL_PANEL2", "start_call_panel2", {0xFB, 0x14, 0x11, 0x30}}
 };
 
 static int hex_nibble(char c)
@@ -57,9 +59,13 @@ int uart_protocol_parse_control_frame(const char *input, unsigned char frame[4])
         while (*p && (isspace((unsigned char)*p) || *p == ':' || *p == '-')) p++;
         if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) p += 2;
         if (p[0] == '\\' && (p[1] == 'x' || p[1] == 'X')) p += 2;
+        // Check p[0] before reading p[1]: after the separator/prefix skips above
+        // p may sit on the NUL terminator, and reading p[1] would be one byte
+        // out of bounds. hex_nibble('\0') < 0, so this bails before touching p[1].
         hi = hex_nibble(p[0]);
+        if (hi < 0) return -1;
         lo = hex_nibble(p[1]);
-        if (hi < 0 || lo < 0) return -1;
+        if (lo < 0) return -1;
         frame[count++] = (unsigned char)((hi << 4) | lo);
         p += 2;
     }

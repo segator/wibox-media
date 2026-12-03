@@ -1,4 +1,5 @@
 #include "mqtt.h"
+#include "video_osd.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -42,12 +43,28 @@ typedef struct {
     int rtsp_enabled;
     int developer_mode_enabled;
     int video_bitrate_kbps;
+    int vds_address;            /* last SAVE_ADDR from the MCU, -1 = unknown */
+    int vds_write_armed;
+    int health_ok;
+    char health_detail[96];
     int sip_outgoing_call_enabled;
     int hangup_on_door_unlock;
+    int video_secondary_enabled;
+    int video_secondary_max_ms;
+    int secondary_camera_active;
+    char secondary_camera_reason[64];
+    int main_camera_active;
+    char main_camera_reason[64];
     char outgoing_call_target[256];
     int outgoing_call_timeout;
     int ring_snapshot_delay_ms;
     int call_forward_enabled;
+    char sip_allowed_peers[256];
+    int sip_incoming_calls_enabled;
+    int sip_incoming_requires_ring_ms;
+    int sip_incoming_block_after_hangup_ms;
+    int hangup_on_door_unlock_delay_ms;
+    int developer_simulated_ding_opens_panel;
     char media_state[CALL_SESSION_STATE_SIZE];
     char call_id[CALL_SESSION_ID_SIZE];
     int firmware_update_enabled;
@@ -68,6 +85,96 @@ typedef struct {
 } mqtt_state_t;
 
 static mqtt_state_t mqtt_state;
+
+/*
+ * Integer/boolean settings imported from cmos486/wibox-media. One table drives
+ * discovery, the subscription list, /set handling and the republish on
+ * connect, so a new entry cannot end up published but not subscribed.
+ * Values are retained by Home Assistant and re-applied on every connect.
+ */
+typedef struct {
+    const char* key;          /* sip_media.conf key, also the object id */
+    const char* suffix;       /* state topic; command topic is suffix/set */
+    const char* name;
+    int is_switch;
+    int min, max, step;
+    const char* unit;
+    const char* icon;
+} mqtt_int_setting_t;
+
+static const mqtt_int_setting_t mqtt_int_settings[] = {
+    {"rtsp_intercom_line_enabled", "rtsp/intercom_line_enabled",
+     "Video RTSP Viewers Open Intercom Line", 1, 0, 1, 1, "", "phone-lock"},
+    {"rtsp_intercom_line_max_seconds", "rtsp/intercom_line_max_seconds",
+     "Video RTSP Intercom Line Max Hold", 0, 0, 3600, 10, "s", "timer-lock-outline"},
+    {"rtsp_backchannel_enabled", "rtsp/backchannel_enabled",
+     "Video RTSP Audio Backchannel", 1, 0, 1, 1, "", "microphone-message"},
+    {"rtsp_backchannel_requires_line", "rtsp/backchannel_requires_line",
+     "Video RTSP Backchannel Requires Open Line", 1, 0, 1, 1, "", "microphone-lock"},
+    {"audio_silence_recovery_enabled", "health/audio_silence_recovery",
+     "Audio Silence Recovery", 1, 0, 1, 1, "", "microphone-off"},
+    {"audio_silence_reboot_enabled", "health/audio_silence_reboot",
+     "Audio Silence Reboot", 1, 0, 1, 1, "", "restart-alert"},
+    /* Street camera on demand (camera/main/set); see docs/sip_media.md. */
+    {"monitor_enabled", "camera/main/enabled",
+     "Street Camera On Demand Enabled", 1, 0, 1, 1, "", "cctv"},
+    {"monitor_max_seconds", "camera/main/max_seconds",
+     "Street Camera On Demand Duration", 0, MONITOR_MIN_SECONDS,
+     MONITOR_MAX_SECONDS, 5, "s", "timer-outline"},
+    /* Video status overlay (hardware OSD band); see docs/sip_media.md. */
+    {"video_osd_status_enabled", "video/osd_status_enabled",
+     "Video Status Overlay", 1, 0, 1, 1, "", "subtitles-outline"},
+    {"video_osd_connecting_ms", "video/osd_connecting_ms",
+     "Video Status Overlay Connecting Duration", 0, 0, VIDEO_OSD_CONNECTING_MS_MAX,
+     500, "ms", "timer-sand"},
+};
+#define MQTT_INT_SETTING_COUNT \
+    ((int)(sizeof(mqtt_int_settings) / sizeof(mqtt_int_settings[0])))
+static int mqtt_int_setting_values[sizeof(mqtt_int_settings) / sizeof(mqtt_int_settings[0])];
+
+/* Text settings, same model as mqtt_int_settings (key = sip_media.conf key). */
+typedef struct {
+    const char* key;
+    const char* suffix;
+    const char* name;
+    int max_chars;
+    const char* icon;
+} mqtt_text_setting_t;
+
+static const mqtt_text_setting_t mqtt_text_settings[] = {
+    {"video_osd_text_idle", "video/osd_text_idle",
+     "Video Status Overlay Idle Text", VIDEO_OSD_TEXT_MAX_CHARS, "format-text"},
+    {"video_osd_text_connecting", "video/osd_text_connecting",
+     "Video Status Overlay Connecting Text", VIDEO_OSD_TEXT_MAX_CHARS, "format-text"},
+};
+#define MQTT_TEXT_SETTING_COUNT \
+    ((int)(sizeof(mqtt_text_settings) / sizeof(mqtt_text_settings[0])))
+static char mqtt_text_setting_values[sizeof(mqtt_text_settings) /
+                                     sizeof(mqtt_text_settings[0])][VIDEO_OSD_TEXT_MAX_BYTES];
+
+static int mqtt_text_setting_index(const char* key) {
+    int i;
+
+    for (i = 0; key && i < MQTT_TEXT_SETTING_COUNT; i++) {
+        if (strcmp(mqtt_text_settings[i].key, key) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void publish_int_suffix(const char* suffix, int value);
+
+static int mqtt_int_setting_index(const char* key) {
+    int i;
+
+    for (i = 0; key && i < MQTT_INT_SETTING_COUNT; i++) {
+        if (strcmp(mqtt_int_settings[i].key, key) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
 
 static void normalize_id(const char* input, char* out, size_t out_size) {
     size_t i;
@@ -539,7 +646,31 @@ static void unique_id(char* out, size_t out_size, const char* suffix) {
     snprintf(out, out_size, "wibox_%s_%s", mqtt_state.device_id, norm_suffix);
 }
 
+/*
+ * Home Assistant sub-devices. Everyday entities stay on the main device;
+ * settings and diagnostics go to child devices ("<name> SIP", "<name> Video",
+ * "<name> Maintenance") linked to it with via_device. Only the device block
+ * changes: unique_id, topics, names and entity_category stay the same, so
+ * existing entity IDs survive. Set before publishing each discovery config.
+ */
+static const char* discovery_group_id;    /* NULL: main device */
+static const char* discovery_group_name;
+
+static void discovery_group(const char* id, const char* name) {
+    discovery_group_id = id;
+    discovery_group_name = name;
+}
+
 static void device_json(char* out, size_t out_size) {
+    if (discovery_group_id) {
+        snprintf(out, out_size,
+                 "\"device\":{\"identifiers\":[\"wibox_%s_%s\"],\"name\":\"%s %s\","
+                 "\"model\":\"WiBox 7938\",\"manufacturer\":\"Fermax\","
+                 "\"suggested_area\":\"Entrance\",\"via_device\":\"wibox_%s\"}",
+                 mqtt_state.device_id, discovery_group_id, mqtt_state.device_name,
+                 discovery_group_name, mqtt_state.device_id);
+        return;
+    }
     snprintf(out, out_size,
              "\"device\":{\"identifiers\":[\"wibox_%s\"],\"name\":\"%s\","
              "\"model\":\"WiBox 7938\",\"manufacturer\":\"Fermax\","
@@ -554,9 +685,16 @@ static void discovery_topic(char* out, size_t out_size,
     snprintf(out, out_size, "%s/%s/%s/config", mqtt_state.ha_prefix, component, uid);
 }
 
+static void category_json(char* out, size_t out_size, const char* entity_category) {
+    out[0] = '\0';
+    if (entity_category && entity_category[0]) {
+        snprintf(out, out_size, "\"entity_category\":\"%s\",", entity_category);
+    }
+}
+
 static void publish_sensor_config(const char* object_id, const char* name,
                                   const char* state_suffix, const char* device_class,
-                                  const char* icon) {
+                                  const char* icon, const char* entity_category) {
     char topic[256];
     char state_topic[256];
     char uid[192];
@@ -564,6 +702,7 @@ static void publish_sensor_config(const char* object_id, const char* name,
     char payload[2048];
     char class_part[128] = "";
     char icon_part[128] = "";
+    char category_part[64];
 
     discovery_topic(topic, sizeof(topic), "sensor", object_id);
     topic_path(state_topic, sizeof(state_topic), state_suffix);
@@ -576,11 +715,13 @@ static void publish_sensor_config(const char* object_id, const char* name,
     if (icon && icon[0]) {
         snprintf(icon_part, sizeof(icon_part), "\"icon\":\"mdi:%s\",", icon);
     }
+    category_json(category_part, sizeof(category_part), entity_category);
 
     snprintf(payload, sizeof(payload),
              "{\"name\":\"%s\",\"unique_id\":\"%s\",\"state_topic\":\"%s\","
-             "\"availability_topic\":\"%s\",%s%s%s}",
-             name, uid, state_topic, mqtt_state.base_topic, class_part, icon_part, dev);
+             "\"availability_topic\":\"%s\",%s%s%s%s}",
+             name, uid, state_topic, mqtt_state.base_topic, class_part, icon_part,
+             category_part, dev);
     mqtt_publish_raw(topic, payload, 1);
 }
 
@@ -605,8 +746,8 @@ static void publish_uart_event_config(void) {
              "\"disable_push_state\",\"f1_on\",\"f1_off\",\"hang_up_0\","
              "\"hang_up_1\",\"physical_handset_answered\",\"push_state_0\",\"push_state_1\","
              "\"mcu_state_0\",\"mcu_state_1\",\"cmd_down_long_1\","
-             "\"cmd_down_long_2\",\"unknown_fb\"],"
-             "\"icon\":\"mdi:serial-port\",%s}",
+             "\"cmd_down_long_2\",\"start_call_panel2\",\"save_addr\",\"raw_frame\",\"unknown_fb\"],"
+             "\"entity_category\":\"diagnostic\",\"icon\":\"mdi:serial-port\",%s}",
              uid, state_topic, mqtt_state.base_topic, dev);
     mqtt_publish_raw(topic, payload, 1);
 }
@@ -631,14 +772,15 @@ static void publish_call_event_config(void) {
              "\"established\",\"sip_ended\",\"sip_failed\",\"sip_cancelled\","
              "\"physical_handset_answered\",\"hang_up_0\",\"hang_up_1\","
              "\"door_opened\",\"timeout\"],"
-             "\"icon\":\"mdi:phone-log\",%s}",
+             "\"entity_category\":\"diagnostic\",\"icon\":\"mdi:phone-log\",%s}",
              uid, state_topic, mqtt_state.base_topic, dev);
     mqtt_publish_raw(topic, payload, 1);
 }
 
 static void publish_number_config(const char* object_id, const char* name,
                                   const char* topic_suffix, int min, int max,
-                                  int step, const char* unit, const char* icon) {
+                                  int step, const char* unit, const char* icon,
+                                  const char* entity_category) {
     char topic[256];
     char state_topic[256];
     char command_topic[256];
@@ -647,6 +789,7 @@ static void publish_number_config(const char* object_id, const char* name,
     char payload[2048];
     char unit_part[96] = "";
     char icon_part[96] = "";
+    char category_part[64];
 
     discovery_topic(topic, sizeof(topic), "number", object_id);
     topic_path(state_topic, sizeof(state_topic), topic_suffix);
@@ -661,14 +804,15 @@ static void publish_number_config(const char* object_id, const char* name,
     if (icon && icon[0]) {
         snprintf(icon_part, sizeof(icon_part), "\"icon\":\"mdi:%s\",", icon);
     }
+    category_json(category_part, sizeof(category_part), entity_category);
 
     snprintf(payload, sizeof(payload),
              "{\"name\":\"%s\",\"unique_id\":\"%s\","
              "\"state_topic\":\"%s\",\"command_topic\":\"%s\","
              "\"min\":%d,\"max\":%d,\"step\":%d,\"mode\":\"slider\","
-             "\"retain\":true,\"availability_topic\":\"%s\",%s%s%s}",
+             "\"retain\":true,\"availability_topic\":\"%s\",%s%s%s%s}",
              name, uid, state_topic, command_topic, min, max, step,
-             mqtt_state.base_topic, unit_part, icon_part, dev);
+             mqtt_state.base_topic, unit_part, icon_part, category_part, dev);
     mqtt_publish_raw(topic, payload, 1);
 }
 
@@ -690,10 +834,11 @@ static void publish_outgoing_call_target_config(void) {
     device_json(dev, sizeof(dev));
 
     snprintf(payload, sizeof(payload),
-             "{\"name\":\"Outgoing Call Target\",\"unique_id\":\"%s\","
+             "{\"name\":\"SIP Outgoing Call Target\",\"unique_id\":\"%s\","
              "\"state_topic\":\"%s\",\"command_topic\":\"%s\","
              "\"mode\":\"text\",\"max\":255,\"retain\":true,"
-             "\"availability_topic\":\"%s\",\"icon\":\"mdi:phone-dial\",%s}",
+             "\"availability_topic\":\"%s\","
+             "\"entity_category\":\"config\",\"icon\":\"mdi:phone-dial\",%s}",
              uid, state_topic, command_topic, availability_topic, dev);
     mqtt_publish_raw(topic, payload, 1);
 }
@@ -714,11 +859,13 @@ static void publish_outgoing_call_timeout_config(void) {
     device_json(dev, sizeof(dev));
 
     snprintf(payload, sizeof(payload),
-             "{\"name\":\"Outgoing Call Timeout\",\"unique_id\":\"%s\","
+             "{\"name\":\"SIP Outgoing Call Timeout\",\"unique_id\":\"%s\","
              "\"state_topic\":\"%s\",\"command_topic\":\"%s\","
              "\"min\":10,\"max\":120,\"step\":5,\"mode\":\"slider\","
              "\"retain\":true,\"availability_topic\":\"%s\","
-             "\"unit_of_measurement\":\"s\",\"icon\":\"mdi:timer-outline\",%s}",
+             ""
+             "\"entity_category\":\"config\",\"unit_of_measurement\":\"s\","
+             "\"icon\":\"mdi:timer-outline\",%s}",
              uid, state_topic, command_topic, mqtt_state.base_topic, dev);
     mqtt_publish_raw(topic, payload, 1);
 }
@@ -743,6 +890,30 @@ static void publish_button_config(void) {
     mqtt_publish_raw(topic, payload, 1);
 }
 
+/*
+ * Street camera on demand. Always discovered; the daemon refuses the command
+ * while monitor_enabled is off. State: camera/main/state (retained).
+ */
+static void publish_main_camera_button_config(void) {
+    char topic[256];
+    char command_topic[256];
+    char uid[192];
+    char dev[512];
+    char payload[1536];
+
+    discovery_topic(topic, sizeof(topic), "button", "main_camera");
+    topic_path(command_topic, sizeof(command_topic), "camera/main/set");
+    unique_id(uid, sizeof(uid), "main_camera");
+    device_json(dev, sizeof(dev));
+
+    snprintf(payload, sizeof(payload),
+             "{\"name\":\"Show Street Camera\",\"unique_id\":\"%s\","
+             "\"command_topic\":\"%s\",\"payload_press\":\"PRESS\","
+             "\"availability_topic\":\"%s\",\"icon\":\"mdi:doorbell-video\",%s}",
+             uid, command_topic, mqtt_state.base_topic, dev);
+    mqtt_publish_raw(topic, payload, 1);
+}
+
 static void publish_f1_button_config(void) {
     char topic[256];
     char command_topic[256];
@@ -760,6 +931,121 @@ static void publish_f1_button_config(void) {
              "\"command_topic\":\"%s\",\"payload_press\":\"PRESS\","
              "\"availability_topic\":\"%s\",\"icon\":\"mdi:electric-switch\",%s}",
              uid, command_topic, mqtt_state.base_topic, dev);
+    mqtt_publish_raw(topic, payload, 1);
+}
+
+/*
+ * Secondary (hall) camera button. Published only when the opt-in
+ * video_secondary_enabled setting is on; otherwise any retained discovery
+ * config from an earlier enabled run is cleared.
+ */
+static void publish_secondary_camera_button_config(void) {
+    char topic[256];
+    char command_topic[256];
+    char uid[192];
+    char dev[512];
+    char payload[1536];
+
+    discovery_topic(topic, sizeof(topic), "button", "secondary_camera");
+    if (!mqtt_state.video_secondary_enabled) {
+        clear_retained_topic(topic);
+        return;
+    }
+    topic_path(command_topic, sizeof(command_topic), "camera/secondary/set");
+    unique_id(uid, sizeof(uid), "secondary_camera");
+    device_json(dev, sizeof(dev));
+
+    snprintf(payload, sizeof(payload),
+             "{\"name\":\"Show Hall Camera\",\"unique_id\":\"%s\","
+             "\"command_topic\":\"%s\",\"payload_press\":\"PRESS\","
+             "\"availability_topic\":\"%s\",\"icon\":\"mdi:cctv\",%s}",
+             uid, command_topic, mqtt_state.base_topic, dev);
+    mqtt_publish_raw(topic, payload, 1);
+}
+
+static void publish_secondary_camera_settings_config(void) {
+    char topic[256];
+    char state_topic[256];
+    char command_topic[256];
+    char uid[192];
+    char dev[512];
+    char payload[1536];
+
+    discovery_topic(topic, sizeof(topic), "switch", "secondary_camera_enabled");
+    topic_path(state_topic, sizeof(state_topic), "camera/secondary/enabled");
+    topic_path(command_topic, sizeof(command_topic), "camera/secondary/enabled/set");
+    unique_id(uid, sizeof(uid), "secondary_camera_enabled");
+    device_json(dev, sizeof(dev));
+    snprintf(payload, sizeof(payload),
+             "{\"name\":\"Hall Camera Enabled (experimental)\",\"unique_id\":\"%s\","
+             "\"state_topic\":\"%s\",\"command_topic\":\"%s\","
+             "\"availability_topic\":\"%s\",\"payload_on\":\"ON\","
+             "\"payload_off\":\"OFF\",\"retain\":true,\"entity_category\":\"config\","
+             "\"icon\":\"mdi:cctv\",%s}",
+             uid, state_topic, command_topic, mqtt_state.base_topic, dev);
+    mqtt_publish_raw(topic, payload, 1);
+
+    publish_number_config("secondary_camera_max_ms", "Hall Camera Duration",
+                          "camera/secondary/max_ms", VIDEO_SECONDARY_MIN_MS,
+                          VIDEO_SECONDARY_MAX_MS, 500, "ms", "timer-outline",
+                          "config");
+}
+
+/*
+ * VDS address entities. A wrong address silently stops doorbell calls, so
+ * writing is deliberately two-step and never replayed: the write number and
+ * the arm switch are not retained, retained commands on them are ignored,
+ * and the daemon disarms on its own after a timeout or after one write.
+ */
+static void publish_vds_address_configs(void) {
+    char topic[256];
+    char state_topic[256];
+    char command_topic[256];
+    char uid[192];
+    char dev[512];
+    char payload[2048];
+
+    /* HA rejects entity_category config on sensors, so the read-back value
+     * is diagnostic while the read/arm/write controls are config. */
+    publish_sensor_config("vds_address", "VDS Address", "vds/address", "",
+                          "numeric", "diagnostic");
+
+    discovery_topic(topic, sizeof(topic), "button", "vds_address_read");
+    topic_path(command_topic, sizeof(command_topic), "vds/address/read/set");
+    unique_id(uid, sizeof(uid), "vds_address_read");
+    device_json(dev, sizeof(dev));
+    snprintf(payload, sizeof(payload),
+             "{\"name\":\"VDS Address Read\",\"unique_id\":\"%s\","
+             "\"command_topic\":\"%s\",\"payload_press\":\"PRESS\","
+             "\"availability_topic\":\"%s\",\"entity_category\":\"config\","
+             "\"icon\":\"mdi:numeric\",%s}",
+             uid, command_topic, mqtt_state.base_topic, dev);
+    mqtt_publish_raw(topic, payload, 1);
+
+    discovery_topic(topic, sizeof(topic), "switch", "vds_address_write_armed");
+    topic_path(state_topic, sizeof(state_topic), "vds/address/write_armed");
+    topic_path(command_topic, sizeof(command_topic), "vds/address/write_armed/set");
+    unique_id(uid, sizeof(uid), "vds_address_write_armed");
+    snprintf(payload, sizeof(payload),
+             "{\"name\":\"VDS Address Write Armed\",\"unique_id\":\"%s\","
+             "\"state_topic\":\"%s\",\"command_topic\":\"%s\","
+             "\"availability_topic\":\"%s\",\"payload_on\":\"ON\","
+             "\"payload_off\":\"OFF\",\"retain\":false,"
+             "\"entity_category\":\"config\",\"icon\":\"mdi:shield-alert\",%s}",
+             uid, state_topic, command_topic, mqtt_state.base_topic, dev);
+    mqtt_publish_raw(topic, payload, 1);
+
+    discovery_topic(topic, sizeof(topic), "number", "vds_address_write");
+    topic_path(state_topic, sizeof(state_topic), "vds/address");
+    topic_path(command_topic, sizeof(command_topic), "vds/address/write/set");
+    unique_id(uid, sizeof(uid), "vds_address_write");
+    snprintf(payload, sizeof(payload),
+             "{\"name\":\"VDS Address Write\",\"unique_id\":\"%s\","
+             "\"state_topic\":\"%s\",\"command_topic\":\"%s\","
+             "\"min\":0,\"max\":249,\"step\":1,\"mode\":\"box\","
+             "\"retain\":false,\"availability_topic\":\"%s\","
+             "\"entity_category\":\"config\",\"icon\":\"mdi:numeric\",%s}",
+             uid, state_topic, command_topic, mqtt_state.base_topic, dev);
     mqtt_publish_raw(topic, payload, 1);
 }
 
@@ -809,7 +1095,8 @@ static void publish_developer_simulate_ding_button_config(void) {
     snprintf(payload, sizeof(payload),
              "{\"name\":\"Developer Simulate Ding\",\"unique_id\":\"%s\","
              "\"command_topic\":\"%s\",\"payload_press\":\"PRESS\","
-             "\"availability_topic\":\"%s\",\"icon\":\"mdi:bug-play\",%s}",
+             "\"availability_topic\":\"%s\","
+             "\"entity_category\":\"config\",\"icon\":\"mdi:bug-play\",%s}",
              uid, command_topic, availability_topic, dev);
     mqtt_publish_raw(topic, payload, 1);
 }
@@ -833,7 +1120,8 @@ static void publish_developer_simulate_handset_answered_button_config(void) {
     snprintf(payload, sizeof(payload),
              "{\"name\":\"Developer Simulate Handset Answered\",\"unique_id\":\"%s\","
              "\"command_topic\":\"%s\",\"payload_press\":\"PRESS\","
-             "\"availability_topic\":\"%s\",\"icon\":\"mdi:phone-in-talk\",%s}",
+             "\"availability_topic\":\"%s\","
+             "\"entity_category\":\"config\",\"icon\":\"mdi:phone-in-talk\",%s}",
              uid, command_topic, availability_topic, dev);
     mqtt_publish_raw(topic, payload, 1);
 }
@@ -856,7 +1144,8 @@ static void publish_developer_mode_switch_config(void) {
              "{\"name\":\"Developer Mode\",\"unique_id\":\"%s\","
              "\"state_topic\":\"%s\",\"command_topic\":\"%s\","
              "\"payload_on\":\"ON\",\"payload_off\":\"OFF\","
-             "\"availability_topic\":\"%s\",\"icon\":\"mdi:developer-board\",%s}",
+             "\"availability_topic\":\"%s\","
+             "\"entity_category\":\"config\",\"icon\":\"mdi:developer-board\",%s}",
              uid, state_topic, command_topic, mqtt_state.base_topic, dev);
     mqtt_publish_raw(topic, payload, 1);
 }
@@ -921,7 +1210,8 @@ static void publish_firmware_update_button_config(void) {
     snprintf(payload, sizeof(payload),
              "{\"name\":\"Firmware Update Install\",\"unique_id\":\"%s\","
              "\"command_topic\":\"%s\",\"payload_press\":\"PRESS\","
-             "\"availability_topic\":\"%s\",\"icon\":\"mdi:update\",%s}",
+             "\"availability_topic\":\"%s\","
+             "\"entity_category\":\"config\",\"icon\":\"mdi:update\",%s}",
              uid, command_topic, availability_topic, dev);
     mqtt_publish_raw(topic, payload, 1);
 }
@@ -941,7 +1231,8 @@ static void publish_firmware_update_refresh_button_config(void) {
     snprintf(payload, sizeof(payload),
              "{\"name\":\"Firmware Update Refresh\",\"unique_id\":\"%s\","
              "\"command_topic\":\"%s\",\"payload_press\":\"PRESS\","
-             "\"availability_topic\":\"%s\",\"icon\":\"mdi:refresh\",%s}",
+             "\"availability_topic\":\"%s\","
+             "\"entity_category\":\"config\",\"icon\":\"mdi:refresh\",%s}",
              uid, command_topic, mqtt_state.base_topic, dev);
     mqtt_publish_raw(topic, payload, 1);
 }
@@ -961,7 +1252,8 @@ static void publish_firmware_update_binary_sensor_config(void) {
     snprintf(payload, sizeof(payload),
              "{\"name\":\"Firmware Update Available\",\"unique_id\":\"%s\","
              "\"state_topic\":\"%s\",\"payload_on\":\"ON\",\"payload_off\":\"OFF\","
-             "\"availability_topic\":\"%s\",\"icon\":\"mdi:update\",%s}",
+             "\"availability_topic\":\"%s\","
+             "\"entity_category\":\"diagnostic\",\"icon\":\"mdi:update\",%s}",
              uid, state_topic, mqtt_state.base_topic, dev);
     mqtt_publish_raw(topic, payload, 1);
 }
@@ -981,7 +1273,7 @@ static void publish_firmware_update_version_config(void) {
     snprintf(payload, sizeof(payload),
              "{\"name\":\"Firmware Update Version\",\"unique_id\":\"%s\","
              "\"state_topic\":\"%s\",\"availability_topic\":\"%s\","
-             "\"icon\":\"mdi:tag\",%s}",
+             "\"entity_category\":\"diagnostic\",\"icon\":\"mdi:tag\",%s}",
              uid, state_topic, mqtt_state.base_topic, dev);
     mqtt_publish_raw(topic, payload, 1);
 }
@@ -1004,7 +1296,8 @@ static void publish_video_switch_config(void) {
              "{\"name\":\"Video Enabled\",\"unique_id\":\"%s\","
              "\"state_topic\":\"%s\",\"command_topic\":\"%s\","
              "\"availability_topic\":\"%s\",\"payload_on\":\"ON\","
-             "\"payload_off\":\"OFF\",\"retain\":true,\"icon\":\"mdi:video\",%s}",
+             "\"payload_off\":\"OFF\",\"retain\":true,"
+             "\"entity_category\":\"config\",\"icon\":\"mdi:video\",%s}",
              uid, state_topic, command_topic, mqtt_state.base_topic, dev);
     mqtt_publish_raw(topic, payload, 1);
 }
@@ -1024,10 +1317,11 @@ static void publish_rtsp_switch_config(void) {
     device_json(dev, sizeof(dev));
 
     snprintf(payload, sizeof(payload),
-             "{\"name\":\"RTSP Enabled\",\"unique_id\":\"%s\","
+             "{\"name\":\"Video RTSP Enabled\",\"unique_id\":\"%s\","
              "\"state_topic\":\"%s\",\"command_topic\":\"%s\","
              "\"availability_topic\":\"%s\",\"payload_on\":\"ON\","
-             "\"payload_off\":\"OFF\",\"retain\":true,\"icon\":\"mdi:cctv\",%s}",
+             "\"payload_off\":\"OFF\",\"retain\":true,"
+             "\"entity_category\":\"config\",\"icon\":\"mdi:cctv\",%s}",
              uid, state_topic, command_topic, mqtt_state.base_topic, dev);
     mqtt_publish_raw(topic, payload, 1);
 }
@@ -1050,7 +1344,8 @@ static void publish_sip_outgoing_call_switch_config(void) {
              "{\"name\":\"SIP Outgoing Call Enabled\",\"unique_id\":\"%s\","
              "\"state_topic\":\"%s\",\"command_topic\":\"%s\","
              "\"availability_topic\":\"%s\",\"payload_on\":\"ON\","
-             "\"payload_off\":\"OFF\",\"retain\":true,\"icon\":\"mdi:phone-outgoing\",%s}",
+             "\"payload_off\":\"OFF\",\"retain\":true,"
+             "\"entity_category\":\"config\",\"icon\":\"mdi:phone-outgoing\",%s}",
              uid, state_topic, command_topic, mqtt_state.base_topic, dev);
     mqtt_publish_raw(topic, payload, 1);
 }
@@ -1069,12 +1364,119 @@ static void publish_hangup_on_door_unlock_switch_config(void) {
     unique_id(uid, sizeof(uid), "hangup_on_door_unlock");
     device_json(dev, sizeof(dev));
     snprintf(payload, sizeof(payload),
-             "{\"name\":\"Hang Up on Door Unlock\",\"unique_id\":\"%s\","
+             "{\"name\":\"Call Hang Up on Door Unlock\",\"unique_id\":\"%s\","
              "\"state_topic\":\"%s\",\"command_topic\":\"%s\","
              "\"availability_topic\":\"%s\",\"payload_on\":\"ON\","
-             "\"payload_off\":\"OFF\",\"retain\":true,\"icon\":\"mdi:phone-hangup\",%s}",
+             "\"payload_off\":\"OFF\",\"retain\":true,"
+             "\"entity_category\":\"config\",\"icon\":\"mdi:phone-hangup\",%s}",
              uid, state_topic, command_topic, mqtt_state.base_topic, dev);
     mqtt_publish_raw(topic, payload, 1);
+}
+
+static void publish_switch_config(const char* object_id, const char* name,
+                                  const char* topic_suffix, const char* icon,
+                                  const char* entity_category) {
+    char topic[256];
+    char state_topic[256];
+    char command_topic[256];
+    char uid[192];
+    char dev[512];
+    char payload[2048];
+    char category_part[64];
+
+    discovery_topic(topic, sizeof(topic), "switch", object_id);
+    topic_path(state_topic, sizeof(state_topic), topic_suffix);
+    snprintf(command_topic, sizeof(command_topic), "%s/%s/set",
+             mqtt_state.base_topic, topic_suffix);
+    unique_id(uid, sizeof(uid), object_id);
+    device_json(dev, sizeof(dev));
+    category_json(category_part, sizeof(category_part), entity_category);
+    snprintf(payload, sizeof(payload),
+             "{\"name\":\"%s\",\"unique_id\":\"%s\","
+             "\"state_topic\":\"%s\",\"command_topic\":\"%s\","
+             "\"availability_topic\":\"%s\",\"payload_on\":\"ON\","
+             "\"payload_off\":\"OFF\",\"retain\":true,%s\"icon\":\"mdi:%s\",%s}",
+             name, uid, state_topic, command_topic, mqtt_state.base_topic,
+             category_part, icon, dev);
+    mqtt_publish_raw(topic, payload, 1);
+}
+
+/* Problem/OK binary sensor (cmos486/wibox-media eaab9c3). */
+static void publish_health_config(void) {
+    char topic[256];
+    char state_topic[256];
+    char uid[192];
+    char dev[512];
+    char payload[2048];
+
+    discovery_topic(topic, sizeof(topic), "binary_sensor", "health");
+    topic_path(state_topic, sizeof(state_topic), "health/state");
+    unique_id(uid, sizeof(uid), "health");
+    device_json(dev, sizeof(dev));
+    snprintf(payload, sizeof(payload),
+             "{\"name\":\"Health\",\"unique_id\":\"%s\","
+             "\"state_topic\":\"%s\",\"payload_on\":\"PROBLEM\","
+             "\"payload_off\":\"OK\",\"device_class\":\"problem\","
+             "\"availability_topic\":\"%s\",\"entity_category\":\"diagnostic\","
+             "\"icon\":\"mdi:heart-pulse\",%s}",
+             uid, state_topic, mqtt_state.base_topic, dev);
+    mqtt_publish_raw(topic, payload, 1);
+}
+
+static void publish_int_setting_configs(void) {
+    int i;
+
+    for (i = 0; i < MQTT_INT_SETTING_COUNT; i++) {
+        const mqtt_int_setting_t* setting = &mqtt_int_settings[i];
+
+        if (setting->is_switch) {
+            publish_switch_config(setting->key, setting->name, setting->suffix,
+                                  setting->icon, "config");
+        } else {
+            publish_number_config(setting->key, setting->name, setting->suffix,
+                                  setting->min, setting->max, setting->step,
+                                  setting->unit, setting->icon, "config");
+        }
+    }
+}
+
+static void publish_text_config(const char* object_id, const char* name,
+                                const char* topic_suffix, const char* icon,
+                                int max_chars, const char* entity_category) {
+    char topic[256];
+    char state_topic[256];
+    char command_topic[256];
+    char uid[192];
+    char dev[512];
+    char payload[2048];
+    char category_part[64];
+
+    discovery_topic(topic, sizeof(topic), "text", object_id);
+    topic_path(state_topic, sizeof(state_topic), topic_suffix);
+    snprintf(command_topic, sizeof(command_topic), "%s/%s/set",
+             mqtt_state.base_topic, topic_suffix);
+    unique_id(uid, sizeof(uid), object_id);
+    device_json(dev, sizeof(dev));
+    category_json(category_part, sizeof(category_part), entity_category);
+    snprintf(payload, sizeof(payload),
+             "{\"name\":\"%s\",\"unique_id\":\"%s\","
+             "\"state_topic\":\"%s\",\"command_topic\":\"%s\","
+             "\"mode\":\"text\",\"max\":%d,\"retain\":true,"
+             "\"availability_topic\":\"%s\",%s\"icon\":\"mdi:%s\",%s}",
+             name, uid, state_topic, command_topic, max_chars, mqtt_state.base_topic,
+             category_part, icon, dev);
+    mqtt_publish_raw(topic, payload, 1);
+}
+
+static void publish_text_setting_configs(void) {
+    int i;
+
+    for (i = 0; i < MQTT_TEXT_SETTING_COUNT; i++) {
+        const mqtt_text_setting_t* setting = &mqtt_text_settings[i];
+
+        publish_text_config(setting->key, setting->name, setting->suffix,
+                            setting->icon, setting->max_chars, "config");
+    }
 }
 
 static void publish_call_forward_switch_config(void) {
@@ -1095,7 +1497,8 @@ static void publish_call_forward_switch_config(void) {
              "{\"name\":\"Call Forward Enabled\",\"unique_id\":\"%s\","
              "\"state_topic\":\"%s\",\"command_topic\":\"%s\","
              "\"availability_topic\":\"%s\",\"payload_on\":\"ON\","
-             "\"payload_off\":\"OFF\",\"icon\":\"mdi:phone-forward\",%s}",
+             "\"payload_off\":\"OFF\","
+             "\"entity_category\":\"config\",\"icon\":\"mdi:phone-forward\",%s}",
              uid, state_topic, command_topic, mqtt_state.base_topic, dev);
     mqtt_publish_raw(topic, payload, 1);
 }
@@ -1306,10 +1709,122 @@ static void start_firmware_update_install(void) {
     }
 }
 
+/*
+ * Firmware Update Repository worker: the callback checks the repository on
+ * GitHub and saves it (both may block), so it never runs on the MQTT thread.
+ * firmware_repo_apply_mutex serialises workers; firmware_repo_mutex only
+ * guards firmware_update_repo and is never held across the callback.
+ */
+static pthread_mutex_t firmware_repo_apply_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t firmware_repo_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static void* firmware_repo_apply_thread(void* arg) {
+    char* repo = (char*)arg;
+    char current[sizeof(mqtt_state.firmware_update_repo)];
+    int applied = 0;
+
+    pthread_mutex_lock(&firmware_repo_apply_mutex);
+    pthread_mutex_lock(&firmware_repo_mutex);
+    memcpy(current, mqtt_state.firmware_update_repo, sizeof(current));
+    pthread_mutex_unlock(&firmware_repo_mutex);
+    if (strcmp(repo, current) == 0) {
+        /* already in use: just republish */
+    } else if (!mqtt_state.callbacks.set_firmware_update_repo ||
+               mqtt_state.callbacks.set_firmware_update_repo(repo,
+                                                             mqtt_state.user_data) != 0) {
+        printf("%s: firmware update repository '%s' not accepted; keeping '%s'\n",
+               MQTT_FILE, repo, current);
+    } else {
+        printf("%s: firmware update repository set to '%s'\n", MQTT_FILE, repo);
+        applied = 1;
+    }
+    pthread_mutex_lock(&firmware_repo_mutex);
+    if (applied) {
+        snprintf(mqtt_state.firmware_update_repo, sizeof(mqtt_state.firmware_update_repo),
+                 "%s", repo);
+    }
+    publish_suffix("firmware/update/repo", mqtt_state.firmware_update_repo, 1);
+    pthread_mutex_unlock(&firmware_repo_mutex);
+    pthread_mutex_unlock(&firmware_repo_apply_mutex);
+    if (applied && !mqtt_state.firmware_update_installing) {
+        firmware_update_check_and_publish();
+    }
+    free(repo);
+    return NULL;
+}
+
+static int start_firmware_repo_apply(const char* repo) {
+    pthread_t thread;
+    char* copy = strdup(repo);
+
+    if (!copy) {
+        return -1;
+    }
+    if (pthread_create(&thread, NULL, firmware_repo_apply_thread, copy) != 0) {
+        printf("%s: firmware update repository check could not start; keeping '%s'\n",
+               MQTT_FILE, mqtt_state.firmware_update_repo);
+        free(copy);
+        return -1;
+    }
+    pthread_detach(thread);
+    return 0;
+}
+
 void mqtt_publish_discovery(void) {
     if (!mqtt_state.enabled || !mqtt_state.connected) return;
 
     clear_legacy_entities();
+
+    /* Main device: everyday actions and state. */
+    discovery_group(NULL, NULL);
+    publish_button_config();
+    publish_f1_button_config();
+    publish_main_camera_button_config();
+    publish_secondary_camera_button_config();
+    publish_snapshot_button_config();
+    publish_snapshot_image_config();
+    publish_sensor_config("media_state", "Media State", "media/state", "", "phone", NULL);
+    publish_unlock_binary_sensor_config();
+    publish_health_config();
+
+    /* SIP: calls, forwarding and call hang-up. */
+    discovery_group("sip", "SIP");
+    publish_sip_outgoing_call_switch_config();
+    publish_outgoing_call_target_config();
+    publish_outgoing_call_timeout_config();
+    publish_hangup_on_door_unlock_switch_config();
+    publish_call_forward_switch_config();
+    publish_text_config("sip_allowed_peers", "SIP Allowed Peers",
+                        "sip/allowed_peers", "shield-account", 255, "config");
+    publish_switch_config("sip_incoming_calls_enabled", "SIP Incoming Calls Enabled",
+                          "sip/incoming_enabled", "phone-incoming", "config");
+    publish_number_config("sip_incoming_requires_ring", "SIP Incoming Requires Ring Within",
+                          "sip/incoming_requires_ring_ms", 0, 600000, 1000, "ms",
+                          "bell-ring-outline", "config");
+    publish_number_config("sip_incoming_block_after_hangup",
+                          "SIP Incoming Blocked After Hang-up",
+                          "sip/incoming_block_after_hangup_ms", 0, 60000, 1000, "ms",
+                          "phone-cancel", "config");
+    publish_number_config("hangup_on_door_unlock_delay",
+                          "Call Hang Up Delay After Door Unlock",
+                          "call/hangup_on_door_unlock_delay_ms", 0, 30000, 500, "ms",
+                          "timer-sand", "config");
+
+    /* Video: video/RTSP, backchannel, audio silence, camera settings, OSD. */
+    discovery_group("video", "Video");
+    publish_video_switch_config();
+    publish_rtsp_switch_config();
+    publish_number_config("video_bitrate", "Video Bitrate", "video/bitrate_kbps",
+                          512, 4096, 256, "kbps", "video-high-definition", "config");
+    publish_secondary_camera_settings_config();
+    publish_number_config("ring_snapshot_delay", "Snapshot Delay After Ring",
+                          "snapshot/ring_delay_ms", 0, 5000, 500, "ms", "timer-outline",
+                          "config");
+    publish_int_setting_configs();
+    publish_text_setting_configs();
+
+    /* Maintenance: developer, firmware, VDS, reboot and diagnostics. */
+    discovery_group("maintenance", "Maintenance");
     if (mqtt_state.firmware_update_enabled) {
         publish_firmware_update_button_config();
         publish_firmware_update_refresh_button_config();
@@ -1318,35 +1833,33 @@ void mqtt_publish_discovery(void) {
     } else {
         clear_firmware_update_entities();
     }
-    publish_button_config();
-    publish_f1_button_config();
+    publish_text_config("firmware_update_repo", "Firmware Update Repository",
+                        "firmware/update/repo", "source-repository",
+                        (int)sizeof(mqtt_state.firmware_update_repo) - 1, "config");
     publish_reboot_button_config();
     publish_developer_mode_switch_config();
     publish_developer_simulate_ding_button_config();
     publish_developer_simulate_handset_answered_button_config();
-    publish_snapshot_button_config();
-    publish_snapshot_image_config();
+    publish_switch_config("developer_simulated_ding_opens_panel",
+                          "Developer Simulated DING Opens Panel",
+                          "developer/simulated_ding_opens_panel", "phone-in-talk",
+                          "config");
     publish_uart_event_config();
     publish_call_event_config();
-    publish_sensor_config("media_state", "Media State", "media/state", "", "phone");
-    publish_sensor_config("call_id", "Call ID", "call/id", "", "identifier");
-    publish_sensor_config("firmware_version", "Firmware Version", "firmware/version", "", "tag");
-    publish_sensor_config("firmware_commit", "Firmware Commit", "firmware/commit", "", "source-commit");
+    publish_sensor_config("call_id", "Call ID", "call/id", "", "identifier", "diagnostic");
+    publish_sensor_config("firmware_version", "Firmware Version", "firmware/version", "", "tag",
+                          "diagnostic");
+    publish_sensor_config("firmware_commit", "Firmware Commit", "firmware/commit", "",
+                          "source-commit", "diagnostic");
     publish_sensor_config("firmware_build_timestamp", "Firmware Build Timestamp",
-                          "firmware/build_timestamp", "timestamp", "clock-outline");
-    publish_unlock_binary_sensor_config();
-    publish_sensor_config("wifi_rssi", "WiFi RSSI", "wifi/rssi", "signal_strength", "wifi");
-    publish_video_switch_config();
-    publish_rtsp_switch_config();
-    publish_sip_outgoing_call_switch_config();
-    publish_hangup_on_door_unlock_switch_config();
-    publish_number_config("video_bitrate", "Video Bitrate", "video/bitrate_kbps",
-                          512, 4096, 256, "kbps", "video-high-definition");
-    publish_outgoing_call_target_config();
-    publish_outgoing_call_timeout_config();
-    publish_number_config("ring_snapshot_delay", "Ring Snapshot Delay",
-                          "snapshot/ring_delay_ms", 0, 5000, 500, "ms", "timer-outline");
-    publish_call_forward_switch_config();
+                          "firmware/build_timestamp", "timestamp", "clock-outline",
+                          "diagnostic");
+    publish_sensor_config("wifi_rssi", "WiFi RSSI", "wifi/rssi", "signal_strength", "wifi",
+                          "diagnostic");
+    publish_vds_address_configs();
+    publish_sensor_config("health_detail", "Health Detail", "health/detail",
+                          "", "stethoscope", "diagnostic");
+    discovery_group(NULL, NULL);
 }
 
 void mqtt_publish_online(void) {
@@ -1385,6 +1898,56 @@ void mqtt_publish_rtsp_enabled(int enabled) {
     publish_suffix("rtsp/enabled", enabled ? "ON" : "OFF", 1);
 }
 
+void mqtt_publish_vds_address(int address) {
+    char value[16];
+
+    mqtt_state.vds_address = address;
+    snprintf(value, sizeof(value), "%d", address);
+    publish_suffix("vds/address", value, 1);
+}
+
+void mqtt_publish_text_setting(const char* key, const char* value) {
+    int idx = mqtt_text_setting_index(key);
+
+    if (idx < 0) {
+        return;
+    }
+    /* The reconnect replay passes the stored buffer itself; copying a string
+     * onto itself with snprintf is undefined (glibc empties it). */
+    if (value != mqtt_text_setting_values[idx]) {
+        snprintf(mqtt_text_setting_values[idx], sizeof(mqtt_text_setting_values[idx]), "%s",
+                 value ? value : "");
+    }
+    publish_suffix(mqtt_text_settings[idx].suffix, mqtt_text_setting_values[idx], 1);
+}
+
+void mqtt_publish_int_setting(const char* key, int value) {
+    int idx = mqtt_int_setting_index(key);
+
+    if (idx < 0) {
+        return;
+    }
+    mqtt_int_setting_values[idx] = value;
+    if (mqtt_int_settings[idx].is_switch) {
+        publish_suffix(mqtt_int_settings[idx].suffix, value ? "ON" : "OFF", 1);
+    } else {
+        publish_int_suffix(mqtt_int_settings[idx].suffix, value);
+    }
+}
+
+void mqtt_publish_health(int ok, const char* detail) {
+    snprintf(mqtt_state.health_detail, sizeof(mqtt_state.health_detail), "%s",
+             detail ? detail : "");
+    mqtt_state.health_ok = ok ? 1 : 0;
+    publish_suffix("health/state", ok ? "OK" : "PROBLEM", 1);
+    publish_suffix("health/detail", mqtt_state.health_detail, 1);
+}
+
+void mqtt_publish_vds_write_armed(int armed) {
+    mqtt_state.vds_write_armed = armed ? 1 : 0;
+    publish_suffix("vds/address/write_armed", armed ? "ON" : "OFF", 1);
+}
+
 void mqtt_publish_video_bitrate(int bitrate_kbps) {
     char value[32];
     mqtt_state.video_bitrate_kbps = bitrate_kbps;
@@ -1406,11 +1969,59 @@ void mqtt_publish_hangup_on_door_unlock(int enabled) {
                    mqtt_state.hangup_on_door_unlock ? "ON" : "OFF", 1);
 }
 
+void mqtt_publish_secondary_camera(int active, const char* reason) {
+    char safe_reason[sizeof(mqtt_state.secondary_camera_reason)];
+
+    /* Copy first: callers may pass mqtt_state.secondary_camera_reason itself. */
+    snprintf(safe_reason, sizeof(safe_reason), "%s",
+             reason && reason[0] ? reason : (active ? "active" : "idle"));
+    mqtt_state.secondary_camera_active = active ? 1 : 0;
+    memcpy(mqtt_state.secondary_camera_reason, safe_reason, sizeof(safe_reason));
+    publish_suffix("camera/secondary",
+                   mqtt_state.secondary_camera_active ? "ON" : "OFF", 1);
+    publish_suffix("camera/secondary/reason",
+                   mqtt_state.secondary_camera_reason, 1);
+}
+
+void mqtt_publish_main_camera(int active, const char* reason) {
+    char safe_reason[sizeof(mqtt_state.main_camera_reason)];
+
+    snprintf(safe_reason, sizeof(safe_reason), "%s",
+             reason && reason[0] ? reason : (active ? "active" : "idle"));
+    mqtt_state.main_camera_active = active ? 1 : 0;
+    memcpy(mqtt_state.main_camera_reason, safe_reason, sizeof(safe_reason));
+    publish_suffix("camera/main/state",
+                   mqtt_state.main_camera_active ? "ON" : "OFF", 1);
+    publish_suffix("camera/main/reason", mqtt_state.main_camera_reason, 1);
+}
+
+void mqtt_publish_video_secondary_enabled(int enabled) {
+    int changed = mqtt_state.video_secondary_enabled != (enabled ? 1 : 0);
+
+    mqtt_state.video_secondary_enabled = enabled ? 1 : 0;
+    publish_suffix("camera/secondary/enabled",
+                   mqtt_state.video_secondary_enabled ? "ON" : "OFF", 1);
+    if (changed && mqtt_state.enabled && mqtt_state.connected) {
+        /* Show or remove the "Show Hall Camera" button immediately. */
+        publish_secondary_camera_button_config();
+    }
+}
+
+void mqtt_publish_video_secondary_max_ms(int max_ms) {
+    char value[32];
+
+    mqtt_state.video_secondary_max_ms = config_clamp_video_secondary_max_ms(max_ms);
+    snprintf(value, sizeof(value), "%d", mqtt_state.video_secondary_max_ms);
+    publish_suffix("camera/secondary/max_ms", value, 1);
+}
+
 void mqtt_publish_outgoing_call_target(const char* target_uri) {
     const char* value = target_uri ? target_uri : "";
 
-    strncpy(mqtt_state.outgoing_call_target, value,
-            sizeof(mqtt_state.outgoing_call_target) - 1);
+    if (value != mqtt_state.outgoing_call_target) { /* re-publish passes its own buffer */
+        strncpy(mqtt_state.outgoing_call_target, value,
+                sizeof(mqtt_state.outgoing_call_target) - 1);
+    }
     mqtt_state.outgoing_call_target[sizeof(mqtt_state.outgoing_call_target) - 1] = '\0';
     publish_suffix("call/target_uri", mqtt_state.outgoing_call_target, 1);
 }
@@ -1432,6 +2043,43 @@ void mqtt_publish_ring_snapshot_delay(int delay_ms) {
 void mqtt_publish_call_forward_enabled(int enabled) {
     mqtt_state.call_forward_enabled = enabled ? 1 : 0;
     publish_suffix("call_forward/enabled", enabled ? "ON" : "OFF", 1);
+}
+
+void mqtt_publish_sip_allowed_peers(const char* peers) {
+    snprintf(mqtt_state.sip_allowed_peers, sizeof(mqtt_state.sip_allowed_peers), "%s",
+             peers && peers[0] ? peers : "auto");
+    publish_suffix("sip/allowed_peers", mqtt_state.sip_allowed_peers, 1);
+}
+
+void mqtt_publish_sip_incoming_calls_enabled(int enabled) {
+    mqtt_state.sip_incoming_calls_enabled = enabled ? 1 : 0;
+    publish_suffix("sip/incoming_enabled", enabled ? "ON" : "OFF", 1);
+}
+
+static void publish_int_suffix(const char* suffix, int value) {
+    char text[32];
+    snprintf(text, sizeof(text), "%d", value);
+    publish_suffix(suffix, text, 1);
+}
+
+void mqtt_publish_sip_incoming_requires_ring_ms(int value_ms) {
+    mqtt_state.sip_incoming_requires_ring_ms = value_ms;
+    publish_int_suffix("sip/incoming_requires_ring_ms", value_ms);
+}
+
+void mqtt_publish_sip_incoming_block_after_hangup_ms(int value_ms) {
+    mqtt_state.sip_incoming_block_after_hangup_ms = value_ms;
+    publish_int_suffix("sip/incoming_block_after_hangup_ms", value_ms);
+}
+
+void mqtt_publish_hangup_on_door_unlock_delay_ms(int value_ms) {
+    mqtt_state.hangup_on_door_unlock_delay_ms = value_ms;
+    publish_int_suffix("call/hangup_on_door_unlock_delay_ms", value_ms);
+}
+
+void mqtt_publish_developer_simulated_ding_opens_panel(int enabled) {
+    mqtt_state.developer_simulated_ding_opens_panel = enabled ? 1 : 0;
+    publish_suffix("developer/simulated_ding_opens_panel", enabled ? "ON" : "OFF", 1);
 }
 
 static void mqtt_publish_developer_mode(int enabled) {
@@ -1654,6 +2302,78 @@ static void handle_mqtt_message(const char* topic, const char* payload, int reta
         return;
     }
 
+    /* Secondary camera settings: retained (replayed) like other settings. */
+    topic_path(expected, sizeof(expected), "camera/secondary/enabled/set");
+    if (strcmp(topic, expected) == 0) {
+        if (payload_is_on(payload) && mqtt_state.callbacks.set_video_secondary_enabled) {
+            mqtt_state.callbacks.set_video_secondary_enabled(1, mqtt_state.user_data);
+        } else if (payload_is_off(payload) &&
+                   mqtt_state.callbacks.set_video_secondary_enabled) {
+            mqtt_state.callbacks.set_video_secondary_enabled(0, mqtt_state.user_data);
+        }
+        return;
+    }
+
+    topic_path(expected, sizeof(expected), "camera/secondary/max_ms/set");
+    if (strcmp(topic, expected) == 0) {
+        if (parse_int_payload(payload, &int_value) == 0 &&
+            mqtt_state.callbacks.set_video_secondary_max_ms) {
+            mqtt_state.callbacks.set_video_secondary_max_ms(int_value, mqtt_state.user_data);
+        }
+        return;
+    }
+
+    topic_path(expected, sizeof(expected), "camera/secondary/set");
+    if (strcmp(topic, expected) == 0) {
+        /*
+         * Never act on a retained command: a stale retained PRESS would
+         * otherwise switch the building line every time the daemon reconnects.
+         * Payload: ON/PRESS/1 = configured maximum, or a duration in ms.
+         */
+        if (retain) {
+            log_ignored_retained_command(topic);
+            return;
+        }
+        if (!mqtt_state.callbacks.request_secondary_camera) {
+            return;
+        }
+        if (payload_is_on(payload)) {
+            printf("%s: secondary camera command received\n", MQTT_FILE);
+            mqtt_state.callbacks.request_secondary_camera(0, mqtt_state.user_data);
+        } else if (parse_int_payload(payload, &int_value) == 0 && int_value > 0) {
+            printf("%s: secondary camera command received duration_ms=%d\n",
+                   MQTT_FILE, int_value);
+            mqtt_state.callbacks.request_secondary_camera(int_value,
+                                                          mqtt_state.user_data);
+        } else {
+            printf("%s: ignored invalid secondary camera payload\n", MQTT_FILE);
+        }
+        return;
+    }
+
+    topic_path(expected, sizeof(expected), "camera/main/set");
+    if (strcmp(topic, expected) == 0) {
+        /* Never act on a retained command: it would open the shared bus on
+         * every reconnect. ON/PRESS/1 = show, OFF/0 = stop early. */
+        if (retain) {
+            log_ignored_retained_command(topic);
+            return;
+        }
+        if (!mqtt_state.callbacks.request_main_camera) {
+            return;
+        }
+        if (payload_is_on(payload)) {
+            printf("%s: street camera command received\n", MQTT_FILE);
+            mqtt_state.callbacks.request_main_camera(1, mqtt_state.user_data);
+        } else if (payload_is_off(payload)) {
+            printf("%s: street camera stop command received\n", MQTT_FILE);
+            mqtt_state.callbacks.request_main_camera(0, mqtt_state.user_data);
+        } else {
+            printf("%s: ignored invalid street camera payload\n", MQTT_FILE);
+        }
+        return;
+    }
+
     topic_path(expected, sizeof(expected), "developer/simulate_ding/set");
     if (strcmp(topic, expected) == 0) {
         if (retain) {
@@ -1763,6 +2483,96 @@ static void handle_mqtt_message(const char* topic, const char* payload, int reta
         return;
     }
 
+    {
+        int i;
+
+        for (i = 0; i < MQTT_INT_SETTING_COUNT; i++) {
+            const mqtt_int_setting_t* setting = &mqtt_int_settings[i];
+            int value;
+
+            topic_path(expected, sizeof(expected), setting->suffix);
+            strncat(expected, "/set", sizeof(expected) - strlen(expected) - 1);
+            if (strcmp(topic, expected) != 0) {
+                continue;
+            }
+            if (setting->is_switch) {
+                if (payload_is_on(payload)) {
+                    value = 1;
+                } else if (payload_is_off(payload)) {
+                    value = 0;
+                } else {
+                    return;
+                }
+            } else if (parse_int_payload(payload, &value) != 0) {
+                return;
+            }
+            if (mqtt_state.callbacks.set_int_setting) {
+                mqtt_state.callbacks.set_int_setting(setting->key, value,
+                                                     mqtt_state.user_data);
+            }
+            return;
+        }
+    }
+
+    {
+        int i;
+
+        for (i = 0; i < MQTT_TEXT_SETTING_COUNT; i++) {
+            topic_path(expected, sizeof(expected), mqtt_text_settings[i].suffix);
+            strncat(expected, "/set", sizeof(expected) - strlen(expected) - 1);
+            if (strcmp(topic, expected) != 0) {
+                continue;
+            }
+            if (mqtt_state.callbacks.set_text_setting) {
+                mqtt_state.callbacks.set_text_setting(mqtt_text_settings[i].key, payload,
+                                                      mqtt_state.user_data);
+            }
+            return;
+        }
+    }
+
+    /* VDS address: never act on a retained (replayed) command. */
+    topic_path(expected, sizeof(expected), "vds/address/write/set");
+    if (strcmp(topic, expected) == 0) {
+        if (retain) {
+            log_ignored_retained_command(topic);
+            return;
+        }
+        if (parse_int_payload(payload, &int_value) == 0 &&
+            mqtt_state.callbacks.set_vds_address) {
+            mqtt_state.callbacks.set_vds_address(int_value, mqtt_state.user_data);
+        }
+        return;
+    }
+
+    topic_path(expected, sizeof(expected), "vds/address/write_armed/set");
+    if (strcmp(topic, expected) == 0) {
+        if (retain) {
+            log_ignored_retained_command(topic);
+            return;
+        }
+        if (mqtt_state.callbacks.set_vds_write_armed) {
+            if (payload_is_on(payload)) {
+                mqtt_state.callbacks.set_vds_write_armed(1, mqtt_state.user_data);
+            } else if (payload_is_off(payload)) {
+                mqtt_state.callbacks.set_vds_write_armed(0, mqtt_state.user_data);
+            }
+        }
+        return;
+    }
+
+    topic_path(expected, sizeof(expected), "vds/address/read/set");
+    if (strcmp(topic, expected) == 0) {
+        if (retain) {
+            log_ignored_retained_command(topic);
+            return;
+        }
+        if (payload_is_on(payload) && mqtt_state.callbacks.read_vds_address) {
+            mqtt_state.callbacks.read_vds_address(mqtt_state.user_data);
+        }
+        return;
+    }
+
     topic_path(expected, sizeof(expected), "video/bitrate_kbps/set");
     if (strcmp(topic, expected) == 0) {
         if (parse_int_payload(payload, &int_value) == 0 &&
@@ -1828,6 +2638,66 @@ static void handle_mqtt_message(const char* topic, const char* payload, int reta
         return;
     }
 
+    topic_path(expected, sizeof(expected), "sip/allowed_peers/set");
+    if (strcmp(topic, expected) == 0) {
+        if (mqtt_state.callbacks.set_sip_allowed_peers) {
+            mqtt_state.callbacks.set_sip_allowed_peers(payload, mqtt_state.user_data);
+        }
+        return;
+    }
+
+    topic_path(expected, sizeof(expected), "sip/incoming_enabled/set");
+    if (strcmp(topic, expected) == 0) {
+        if (payload_is_on(payload) && mqtt_state.callbacks.set_sip_incoming_calls_enabled) {
+            mqtt_state.callbacks.set_sip_incoming_calls_enabled(1, mqtt_state.user_data);
+        } else if (payload_is_off(payload) && mqtt_state.callbacks.set_sip_incoming_calls_enabled) {
+            mqtt_state.callbacks.set_sip_incoming_calls_enabled(0, mqtt_state.user_data);
+        }
+        return;
+    }
+
+    topic_path(expected, sizeof(expected), "sip/incoming_requires_ring_ms/set");
+    if (strcmp(topic, expected) == 0) {
+        if (parse_int_payload(payload, &int_value) == 0 &&
+            mqtt_state.callbacks.set_sip_incoming_requires_ring_ms) {
+            mqtt_state.callbacks.set_sip_incoming_requires_ring_ms(int_value,
+                                                                   mqtt_state.user_data);
+        }
+        return;
+    }
+
+    topic_path(expected, sizeof(expected), "sip/incoming_block_after_hangup_ms/set");
+    if (strcmp(topic, expected) == 0) {
+        if (parse_int_payload(payload, &int_value) == 0 &&
+            mqtt_state.callbacks.set_sip_incoming_block_after_hangup_ms) {
+            mqtt_state.callbacks.set_sip_incoming_block_after_hangup_ms(int_value,
+                                                                        mqtt_state.user_data);
+        }
+        return;
+    }
+
+    topic_path(expected, sizeof(expected), "call/hangup_on_door_unlock_delay_ms/set");
+    if (strcmp(topic, expected) == 0) {
+        if (parse_int_payload(payload, &int_value) == 0 &&
+            mqtt_state.callbacks.set_hangup_on_door_unlock_delay_ms) {
+            mqtt_state.callbacks.set_hangup_on_door_unlock_delay_ms(int_value,
+                                                                    mqtt_state.user_data);
+        }
+        return;
+    }
+
+    topic_path(expected, sizeof(expected), "developer/simulated_ding_opens_panel/set");
+    if (strcmp(topic, expected) == 0) {
+        if (payload_is_on(payload) &&
+            mqtt_state.callbacks.set_developer_simulated_ding_opens_panel) {
+            mqtt_state.callbacks.set_developer_simulated_ding_opens_panel(1, mqtt_state.user_data);
+        } else if (payload_is_off(payload) &&
+                   mqtt_state.callbacks.set_developer_simulated_ding_opens_panel) {
+            mqtt_state.callbacks.set_developer_simulated_ding_opens_panel(0, mqtt_state.user_data);
+        }
+        return;
+    }
+
     topic_path(expected, sizeof(expected), "firmware/update/install/set");
     if (strcmp(topic, expected) == 0) {
         if (retain) {
@@ -1857,12 +2727,37 @@ static void handle_mqtt_message(const char* topic, const char* payload, int reta
         }
         return;
     }
+
+    /* Firmware update repository: owner/repo only. The existence check and
+     * the save run on a worker thread (network); an invalid, unknown or
+     * unsaved value keeps (and republishes) the value in use. */
+    topic_path(expected, sizeof(expected), "firmware/update/repo/set");
+    if (strcmp(topic, expected) == 0) {
+        char repo[sizeof(mqtt_state.firmware_update_repo)];
+
+        if (config_validate_github_repo(payload, repo, sizeof(repo)) != 0) {
+            printf("%s: firmware update repository rejected (expected owner/repo); "
+                   "keeping '%s'\n", MQTT_FILE, mqtt_state.firmware_update_repo);
+        } else if (strcmp(repo, mqtt_state.firmware_update_repo) != 0 &&
+                   start_firmware_repo_apply(repo) == 0) {
+            return;   /* the worker publishes the outcome */
+        }
+        pthread_mutex_lock(&firmware_repo_mutex);
+        publish_suffix("firmware/update/repo", mqtt_state.firmware_update_repo, 1);
+        pthread_mutex_unlock(&firmware_repo_mutex);
+        return;
+    }
 }
 
 static int mqtt_subscribe_topics(void) {
     static const char* command_suffixes[] = {
         "door/open/set",
         "f1/trigger/set",
+        "camera/secondary/set",
+        "camera/main/set",
+        "camera/secondary/enabled/set",
+        "camera/secondary/max_ms/set",
+        "call/hangup_on_door_unlock/set",
         "system/reboot/set",
         "developer/mode/set",
         "developer/simulate_ding/set",
@@ -1876,10 +2771,20 @@ static int mqtt_subscribe_topics(void) {
         "call/target_uri/set",
         "call/timeout_seconds/set",
         "call_forward/enabled/set",
+        "sip/allowed_peers/set",
+        "sip/incoming_enabled/set",
+        "sip/incoming_requires_ring_ms/set",
+        "sip/incoming_block_after_hangup_ms/set",
+        "call/hangup_on_door_unlock_delay_ms/set",
+        "developer/simulated_ding_opens_panel/set",
+        "vds/address/write/set",
+        "vds/address/write_armed/set",
+        "vds/address/read/set",
         "firmware/update/install/set",
-        "firmware/update/check/set"
+        "firmware/update/check/set",
+        "firmware/update/repo/set"
     };
-    unsigned char packet[2048];
+    unsigned char packet[4096];
     unsigned char response[64];
     unsigned char type;
     size_t pos = 0;
@@ -1898,6 +2803,22 @@ static int mqtt_subscribe_topics(void) {
     }
     for (i = 0; i < sizeof(command_suffixes) / sizeof(command_suffixes[0]); i++) {
         topic_path(topic, sizeof(topic), command_suffixes[i]);
+        if (mqtt_append_str(packet, sizeof(packet), &pos, topic) < 0 ||
+            mqtt_append_bytes(packet, sizeof(packet), &pos, (const unsigned char*)"\x00", 1) < 0) {
+            return -1;
+        }
+    }
+    for (i = 0; i < (size_t)MQTT_TEXT_SETTING_COUNT; i++) {
+        topic_path(topic, sizeof(topic), mqtt_text_settings[i].suffix);
+        strncat(topic, "/set", sizeof(topic) - strlen(topic) - 1);
+        if (mqtt_append_str(packet, sizeof(packet), &pos, topic) < 0 ||
+            mqtt_append_bytes(packet, sizeof(packet), &pos, (const unsigned char*)"\x00", 1) < 0) {
+            return -1;
+        }
+    }
+    for (i = 0; i < (size_t)MQTT_INT_SETTING_COUNT; i++) {
+        topic_path(topic, sizeof(topic), mqtt_int_settings[i].suffix);
+        strncat(topic, "/set", sizeof(topic) - strlen(topic) - 1);
         if (mqtt_append_str(packet, sizeof(packet), &pos, topic) < 0 ||
             mqtt_append_bytes(packet, sizeof(packet), &pos, (const unsigned char*)"\x00", 1) < 0) {
             return -1;
@@ -1980,11 +2901,16 @@ static void* mqtt_thread_func(void* arg) {
         time_t last_ping;
 
         if (mqtt_connect_session() != 0 || mqtt_subscribe_topics() != 0) {
+            /* Serialize the socket teardown with senders (which hold io_mutex
+             * while writing to mqtt_state.sock) so we never close() the fd out
+             * from under an in-flight publish. */
+            pthread_mutex_lock(&mqtt_state.io_mutex);
             mqtt_state.connected = 0;
             if (mqtt_state.sock >= 0) {
                 close(mqtt_state.sock);
                 mqtt_state.sock = -1;
             }
+            pthread_mutex_unlock(&mqtt_state.io_mutex);
             printf("%s: broker unavailable or unauthorized, retrying later\n", MQTT_FILE);
             sleep(30);
             continue;
@@ -2011,10 +2937,44 @@ static void* mqtt_thread_func(void* arg) {
         mqtt_publish_video_bitrate(mqtt_state.video_bitrate_kbps);
         mqtt_publish_sip_outgoing_call_enabled(mqtt_state.sip_outgoing_call_enabled);
         mqtt_publish_hangup_on_door_unlock(mqtt_state.hangup_on_door_unlock);
+        publish_suffix("camera/secondary/enabled",
+                       mqtt_state.video_secondary_enabled ? "ON" : "OFF", 1);
+        mqtt_publish_video_secondary_max_ms(mqtt_state.video_secondary_max_ms);
+        mqtt_publish_secondary_camera(mqtt_state.secondary_camera_active,
+                                      mqtt_state.secondary_camera_reason);
+        mqtt_publish_main_camera(mqtt_state.main_camera_active,
+                                 mqtt_state.main_camera_reason);
         mqtt_publish_outgoing_call_target(mqtt_state.outgoing_call_target);
         mqtt_publish_outgoing_call_timeout(mqtt_state.outgoing_call_timeout);
         mqtt_publish_ring_snapshot_delay(mqtt_state.ring_snapshot_delay_ms);
         mqtt_publish_call_forward_enabled(mqtt_state.call_forward_enabled);
+        mqtt_publish_sip_allowed_peers(mqtt_state.sip_allowed_peers);
+        mqtt_publish_sip_incoming_calls_enabled(mqtt_state.sip_incoming_calls_enabled);
+        mqtt_publish_sip_incoming_requires_ring_ms(mqtt_state.sip_incoming_requires_ring_ms);
+        mqtt_publish_sip_incoming_block_after_hangup_ms(
+            mqtt_state.sip_incoming_block_after_hangup_ms);
+        mqtt_publish_hangup_on_door_unlock_delay_ms(mqtt_state.hangup_on_door_unlock_delay_ms);
+        mqtt_publish_developer_simulated_ding_opens_panel(
+            mqtt_state.developer_simulated_ding_opens_panel);
+        mqtt_publish_vds_write_armed(mqtt_state.vds_write_armed);
+        {
+            int i;
+            for (i = 0; i < MQTT_INT_SETTING_COUNT; i++) {
+                mqtt_publish_int_setting(mqtt_int_settings[i].key,
+                                         mqtt_int_setting_values[i]);
+            }
+            for (i = 0; i < MQTT_TEXT_SETTING_COUNT; i++) {
+                mqtt_publish_text_setting(mqtt_text_settings[i].key,
+                                          mqtt_text_setting_values[i]);
+            }
+        }
+        mqtt_publish_health(mqtt_state.health_ok, mqtt_state.health_detail);
+        pthread_mutex_lock(&firmware_repo_mutex);
+        publish_suffix("firmware/update/repo", mqtt_state.firmware_update_repo, 1);
+        pthread_mutex_unlock(&firmware_repo_mutex);
+        if (mqtt_state.vds_address >= 0) {
+            mqtt_publish_vds_address(mqtt_state.vds_address);
+        }
         mqtt_publish_wifi_stats();
 
         while (mqtt_state.running) {
@@ -2035,11 +2995,15 @@ static void* mqtt_thread_func(void* arg) {
             }
         }
 
+        /* Same as above: close under io_mutex so a concurrent publish cannot be
+         * mid-write on this fd when it is closed and later reassigned. */
+        pthread_mutex_lock(&mqtt_state.io_mutex);
         mqtt_state.connected = 0;
         if (mqtt_state.sock >= 0) {
             close(mqtt_state.sock);
             mqtt_state.sock = -1;
         }
+        pthread_mutex_unlock(&mqtt_state.io_mutex);
         if (mqtt_state.running) {
             printf("%s: connection stopped, retrying\n", MQTT_FILE);
             sleep(5);
@@ -2074,11 +3038,57 @@ int mqtt_init(const wibox_config_t* app_config, const char* local_ip,
     mqtt_state.video_bitrate_kbps = app_config->video_bitrate_kbps;
     mqtt_state.sip_outgoing_call_enabled = app_config->sip_outgoing_call_enabled ? 1 : 0;
     mqtt_state.hangup_on_door_unlock = app_config->hangup_on_door_unlock ? 1 : 0;
+    mqtt_state.video_secondary_enabled = app_config->video_secondary_enabled ? 1 : 0;
+    mqtt_state.video_secondary_max_ms =
+        config_clamp_video_secondary_max_ms(app_config->video_secondary_max_ms);
+    mqtt_state.secondary_camera_active = 0;
+    snprintf(mqtt_state.secondary_camera_reason,
+             sizeof(mqtt_state.secondary_camera_reason), "startup");
+    mqtt_state.main_camera_active = 0;
+    snprintf(mqtt_state.main_camera_reason,
+             sizeof(mqtt_state.main_camera_reason), "startup");
     strncpy(mqtt_state.outgoing_call_target, app_config->outgoing_call_target,
             sizeof(mqtt_state.outgoing_call_target) - 1);
     mqtt_state.outgoing_call_timeout = app_config->outgoing_call_timeout;
     mqtt_state.ring_snapshot_delay_ms = app_config->ring_snapshot_delay_ms;
     mqtt_state.call_forward_enabled = app_config->serial_listener_enabled ? 1 : 0;
+    snprintf(mqtt_state.sip_allowed_peers, sizeof(mqtt_state.sip_allowed_peers), "%s",
+             app_config->sip_allowed_peers[0] ? app_config->sip_allowed_peers : "auto");
+    mqtt_state.sip_incoming_calls_enabled = app_config->sip_incoming_calls_enabled ? 1 : 0;
+    mqtt_state.sip_incoming_requires_ring_ms = app_config->sip_incoming_requires_ring_ms;
+    mqtt_state.sip_incoming_block_after_hangup_ms =
+        app_config->sip_incoming_block_after_hangup_ms;
+    mqtt_state.hangup_on_door_unlock_delay_ms = app_config->hangup_on_door_unlock_delay_ms;
+    mqtt_state.developer_simulated_ding_opens_panel =
+        app_config->developer_simulated_ding_opens_panel ? 1 : 0;
+    mqtt_state.vds_address = -1;
+    mqtt_state.vds_write_armed = 0;
+    mqtt_state.health_ok = 1;
+    snprintf(mqtt_state.health_detail, sizeof(mqtt_state.health_detail), "ok");
+    mqtt_int_setting_values[mqtt_int_setting_index("rtsp_intercom_line_enabled")] =
+        app_config->rtsp_intercom_line_enabled;
+    mqtt_int_setting_values[mqtt_int_setting_index("rtsp_intercom_line_max_seconds")] =
+        app_config->rtsp_intercom_line_max_seconds;
+    mqtt_int_setting_values[mqtt_int_setting_index("rtsp_backchannel_enabled")] =
+        app_config->rtsp_backchannel_enabled;
+    mqtt_int_setting_values[mqtt_int_setting_index("rtsp_backchannel_requires_line")] =
+        app_config->rtsp_backchannel_requires_line;
+    mqtt_int_setting_values[mqtt_int_setting_index("audio_silence_recovery_enabled")] =
+        app_config->audio_silence_recovery_enabled;
+    mqtt_int_setting_values[mqtt_int_setting_index("audio_silence_reboot_enabled")] =
+        app_config->audio_silence_reboot_enabled;
+    mqtt_int_setting_values[mqtt_int_setting_index("monitor_enabled")] =
+        app_config->monitor_enabled ? 1 : 0;
+    mqtt_int_setting_values[mqtt_int_setting_index("monitor_max_seconds")] =
+        config_clamp_monitor_max_seconds(app_config->monitor_max_seconds);
+    mqtt_int_setting_values[mqtt_int_setting_index("video_osd_status_enabled")] =
+        app_config->video_osd_status_enabled ? 1 : 0;
+    mqtt_int_setting_values[mqtt_int_setting_index("video_osd_connecting_ms")] =
+        app_config->video_osd_connecting_ms;
+    snprintf(mqtt_text_setting_values[mqtt_text_setting_index("video_osd_text_idle")],
+             VIDEO_OSD_TEXT_MAX_BYTES, "%s", app_config->video_osd_text_idle);
+    snprintf(mqtt_text_setting_values[mqtt_text_setting_index("video_osd_text_connecting")],
+             VIDEO_OSD_TEXT_MAX_BYTES, "%s", app_config->video_osd_text_connecting);
     snprintf(mqtt_state.media_state, sizeof(mqtt_state.media_state), "idle");
     snprintf(mqtt_state.call_id, sizeof(mqtt_state.call_id), "none");
     mqtt_state.firmware_update_enabled = app_config->firmware_update_enabled;

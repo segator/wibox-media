@@ -1,4 +1,5 @@
 #include "runtime_config.h"
+#include "config.h"
 
 #include <ctype.h>
 #include <string.h>
@@ -80,6 +81,16 @@ int clamp_recording_max_seconds(int seconds)
     return seconds;
 }
 
+int clamp_secondary_camera_duration_ms(int requested_ms, int max_ms)
+{
+    if (max_ms < VIDEO_SECONDARY_MIN_MS) max_ms = VIDEO_SECONDARY_MIN_MS;
+    if (max_ms > VIDEO_SECONDARY_MAX_MS) max_ms = VIDEO_SECONDARY_MAX_MS;
+    if (requested_ms <= 0) return max_ms;
+    if (requested_ms < VIDEO_SECONDARY_MIN_MS) return VIDEO_SECONDARY_MIN_MS;
+    if (requested_ms > max_ms) return max_ms;
+    return requested_ms;
+}
+
 int normalize_sip_target_uri(const char *input, char *out, size_t out_size)
 {
     const char *start;
@@ -115,4 +126,26 @@ int normalize_sip_target_uri(const char *input, char *out, size_t out_size)
     memcpy(out, start, len);
     out[len] = '\0';
     return 0;
+}
+
+static int clamp_ms(int value_ms, int max_ms)
+{
+    if (value_ms < 0) return 0;
+    if (value_ms > max_ms) return max_ms;
+    return value_ms;
+}
+
+int clamp_sip_incoming_requires_ring_ms(int value_ms)
+{
+    return clamp_ms(value_ms, 600000);
+}
+
+int clamp_sip_incoming_block_after_hangup_ms(int value_ms)
+{
+    return clamp_ms(value_ms, 60000);
+}
+
+int clamp_hangup_on_door_unlock_delay_ms(int value_ms)
+{
+    return clamp_ms(value_ms, 30000);
 }

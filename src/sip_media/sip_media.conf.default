@@ -5,10 +5,28 @@
 # SIP Configuration
 sip_outgoing_call_enabled=1
 hangup_on_door_unlock=1
+# Delay between an MQTT door unlock and the automatic hang-up (0 = immediate).
+hangup_on_door_unlock_delay_ms=0
 outgoing_call_target=sip:1000@192.168.0.31:5060
 outgoing_call_timeout=60
 sip_port=5060
 rtp_port=8000
+# Auto-answer direct incoming INVITEs (1) or decline them with 603 (0).
+sip_incoming_calls_enabled=1
+# SIP peers allowed to send requests/responses (comma separated):
+#   auto       host of outgoing_call_target (IPv4 literal only)
+#   A.B.C.D    single IPv4 address, A.B.C.D/N for a subnet
+#   any        accept every source (previous trusted-LAN behaviour)
+# "auto" only applies while sip_outgoing_call_enabled=1. With outgoing calls
+# disabled, list the host that calls the WiBox (e.g. a talk-back server).
+# Example for a PBX plus a LAN softphone: auto,192.168.0.0/24
+sip_allowed_peers=auto
+# Reject new incoming INVITEs (486) unless a panel ring happened within this
+# many ms (0 = off, 90000 recommended): answering opens the building line.
+sip_incoming_requires_ring_ms=0
+# Reject new incoming INVITEs (486) for this many ms after the WiBox itself
+# hung up (door unlock, panel hang-up, handset). 0 = off, e.g. 10000.
+sip_incoming_block_after_hangup_ms=0
 
 # Video Configuration
 video_enabled=0
@@ -18,6 +36,8 @@ video_bitrate_kbps=4096
 video_gop_n=25
 video_idr_interval=1
 video_brc_mode=0
+# H.264 profile-level-id advertised in SDP; encoder emits Main L3.0 (4d401e)
+#video_h264_profile_level_id=42e01e
 video_rtsp_periodic_idr_ms=0
 video_recording_enabled=0
 video_recording_path=/tmp/wibox-last-call.h264
@@ -26,6 +46,51 @@ rtsp_enabled=0
 rtsp_port=8554
 rtsp_auth_user=
 rtsp_auth_pass=
+# Secondary (hall) camera via the F1 auxiliary output (installation-specific:
+# only where a hall camera video switcher is wired to F1). Only acts while the
+# panel line is already open: F1 ON (FB 17 01 23), then F1 OFF (FB 17 00 22)
+# after video_secondary_max_ms (clamped 1000-15000). See docs/sip_media.md.
+video_secondary_enabled=0
+video_secondary_max_ms=5000
+# Street camera on demand: camera/main/set opens the idle line (START_CALL) and
+# closes it after monitor_max_seconds (clamped 5-60). The bus is shared: while
+# held, other monitors in the building cannot use it. A ring releases it.
+monitor_enabled=0
+monitor_max_seconds=20
+
+# Status overlay burned into the H.264 main stream by the encoder's hardware
+# OSD, so viewers can tell the plain blue picture apart from real video: the
+# idle text while the intercom line is closed, the connecting text for
+# video_osd_connecting_ms (0-15000) after the line opens, then nothing.
+# Texts are UTF-8, at most 32 characters; an empty text shows no band.
+video_osd_status_enabled=0
+video_osd_connecting_ms=3000
+video_osd_text_idle=No call
+video_osd_text_connecting=Connecting camera…
+
+# Open the VDS bus line (Fermax auto switch-on, START_CALL) while RTSP clients
+# are connected. OFF by default: while the line is held the street panel gets
+# a busy tone and doorbell calls do not happen at all (docs/coexistence.md).
+# Never enable it with a 24/7 consumer (Scrypted, NVR, go2rtc always-on).
+rtsp_intercom_line_enabled=0
+# Safety cap: never hold the VDS bus for longer than this, however long a client
+# stays connected (0 disables the cap). On reaching it the line is released and
+# not reopened until every client has disconnected, so a forgotten dashboard
+# card cannot sit on a shared bus forever.
+rtsp_intercom_line_max_seconds=180
+# ONVIF audio backchannel (sendonly PCMA, trackID=2) for go2rtc two-way audio.
+# Only offered to clients that ask for it (ONVIF Require header or go2rtc).
+# It never opens the building line. With requires_line=1 the audio is played
+# only while the line is already open (a call, or the opt-in line hold above);
+# a SIP call's own audio always takes priority.
+rtsp_backchannel_enabled=1
+rtsp_backchannel_requires_line=1
+
+# Health: restart the audio engine when the capture stays digitally silent for
+# 20 s while RTSP listeners are connected. Reboot is opt-in and never happens
+# during a call or while the intercom line is open.
+audio_silence_recovery_enabled=1
+audio_silence_reboot_enabled=0
 
 # Snapshot Configuration
 ring_snapshot_delay_ms=2000
@@ -35,6 +100,9 @@ sip_listen_pipe=/tmp/pipe_sip
 
 # Message Configuration
 ding_message=DING
+
+# Developer DING (pipe/MQTT) also sends START_CALL, occupying the building line.
+developer_simulated_ding_opens_panel=0
 
 # Intercom serial listener
 serial_listener_enabled=1

@@ -1,0 +1,41 @@
+{
+   "name": "@wibox-media/scrypted-wibox-intercom",
+   "description": "Two-way audio talkback (Intercom) for a Fermax WiBox camera in Scrypted, via a SIP call carrying PCMA.",
+   "version": "0.1.0",
+   "private": true,
+   "scripts": {
+      "scrypted-setup-project": "scrypted-setup-project",
+      "prescrypted-setup-project": "scrypted-package-json",
+      "build": "scrypted-webpack && NODE_ENV=production scrypted-webpack",
+      "prepublishOnly": "NODE_ENV=production scrypted-webpack",
+      "prescrypted-vscode-launch": "scrypted-webpack",
+      "scrypted-vscode-launch": "scrypted-deploy-debug",
+      "scrypted-deploy-debug": "scrypted-deploy-debug",
+      "scrypted-debug": "scrypted-debug",
+      "scrypted-deploy": "scrypted-deploy",
+      "scrypted-readme": "scrypted-readme",
+      "scrypted-package-json": "scrypted-package-json",
+      "pretest": "tsc -p tsconfig.test.json",
+      "test": "node --test .test-out/test/*.test.js"
+   },
+   "keywords": [
+      "scrypted",
+      "plugin",
+      "intercom",
+      "sip",
+      "fermax",
+      "wibox"
+   ],
+   "scrypted": {
+      "name": "WiBox Intercom",
+      "type": "API",
+      "interfaces": [
+         "MixinProvider"
+      ]
+   },
+   "devDependencies": {
+      "@scrypted/sdk": "^0.5.63",
+      "@types/node": "^22.10.0",
+      "typescript": "^5.6.3"
+   }
+}

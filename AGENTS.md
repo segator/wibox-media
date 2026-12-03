@@ -50,8 +50,12 @@ For product/user context:
 - `docs/getting_started.md`
 - `docs/recovery.md`
 - `docs/sip_media.md`
+- `docs/homekit_scrypted.md`
+- `docs/vds-bus.md` and `docs/coexistence.md` (VDS bus, shared building line)
 - `docs/updates.md`
 - `docs/architecture.md`
+- `docs/stock_firmware.md`
+- `docs/credentials.md`
 
 For low-level reverse-engineering context:
 
@@ -74,6 +78,8 @@ For low-level reverse-engineering context:
 - `src/firmware_update.c`: HTTPS release downloader, verifier and MTD updater.
 - `scripts/verify_image.sh`: generated image invariant checks.
 - `tests/mqtt_native_mock.py`: host MQTT/Home Assistant regression test.
+- `integrations/scrypted-wibox/`: Scrypted talk-back plugin (TypeScript,
+  `npm test`) for the HomeKit route; not part of the firmware image.
 
 ## Hardware And Device
 
@@ -82,7 +88,8 @@ For low-level reverse-engineering context:
 | Device | WiBox GK7102S, ARM11 |
 | Camera | PAL CVBS sensor, D1 = 688x576 |
 | Default dev IP | `192.168.0.196` |
-| Default root password | `qv2008` |
+| Default root password | `qv2008` (stock rootfs hash, unchanged by this firmware) |
+| Serial console | 115200 8N1; `ttySGK2` per original guide (B007), `ttySGK0` on stock B013 |
 | Intercom serial | `/dev/ttySGK1` |
 | Custom `/usr` partition | `mtd4` |
 | Persistent config | `/mnt/mtd` |

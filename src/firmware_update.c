@@ -14,6 +14,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/stat.h>
@@ -43,9 +44,12 @@
 #ifndef FLASH_BLOCK
 #define FLASH_BLOCK 4096
 #endif
+/* mtd4 (/usr) partition size on the WiBox: 0x00b10000 bytes. */
 #ifndef MAX_IMAGE_SIZE
-#define MAX_IMAGE_SIZE 11534336
+#define MAX_IMAGE_SIZE 0x00b10000
 #endif
+#define CRAMFS_MAGIC 0x28cd3d45U
+#define CRAMFS_SIGNATURE "Compressed ROMFS"
 #define MAX_REDIRECTS 5
 #define LEGACY_REPO "aymerici/wibox-media"
 
@@ -418,6 +422,9 @@ static int fetch_url(const char *url, body_writer_fn writer, void *writer_ctx,
                      text_buffer_t *response_text, char *final_url, size_t final_url_size,
                      int depth);
 
+/* HTTP status of the last response parsed by fetch_once (0 = none). */
+static int last_http_status;
+
 static int fetch_once(const char *url, body_writer_fn writer, void *writer_ctx,
                       text_buffer_t *response_text, char *redirect_url, size_t redirect_size) {
     char host[256];
@@ -435,6 +442,7 @@ static int fetch_once(const char *url, body_writer_fn writer, void *writer_ctx,
     int status = 0;
 
     (void)response_text;
+    last_http_status = 0;
     if (parse_https_url(url, host, sizeof(host), &port, path, sizeof(path)) != 0) {
         log_line(stderr, "[!] bad url: %s", url);
         return -1;
@@ -537,6 +545,7 @@ static int fetch_once(const char *url, body_writer_fn writer, void *writer_ctx,
         close(fd);
         return -1;
     }
+    last_http_status = status;
 
     if (status >= 300 && status < 400) {
         const char *loc = header_value(headers, "Location");
@@ -894,6 +903,67 @@ static int ota_guard_begin(const char *watchdog_device) {
     return 0;
 }
 
+static uint32_t read_le32(const unsigned char *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+/*
+ * Reject files that are not a cramfs image for /usr: wrong magic or
+ * signature, or a superblock size that does not fit the file. Trailing
+ * padding after the filesystem (0xff fill, full partition dumps) is allowed.
+ */
+static int validate_cramfs_image(const char *path, size_t file_size) {
+    unsigned char header[32];
+    uint32_t fs_size;
+    ssize_t n;
+    int fd;
+
+    if (file_size < sizeof(header) || file_size > MAX_IMAGE_SIZE) {
+        log_line(stderr, "[!] image size %zu outside 32..%u bytes", file_size,
+                 (unsigned)MAX_IMAGE_SIZE);
+        return -1;
+    }
+    fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        log_line(stderr, "[!] open(%s): %s", path, strerror(errno));
+        return -1;
+    }
+    n = read(fd, header, sizeof(header));
+    close(fd);
+    if (n != (ssize_t)sizeof(header)) {
+        log_line(stderr, "[!] unable to read cramfs header from %s", path);
+        return -1;
+    }
+    if (read_le32(header) != CRAMFS_MAGIC ||
+        memcmp(header + 16, CRAMFS_SIGNATURE, strlen(CRAMFS_SIGNATURE)) != 0) {
+        log_line(stderr, "[!] %s is not a cramfs image (bad magic/signature)", path);
+        return -1;
+    }
+    fs_size = read_le32(header + 4);
+    if (fs_size < sizeof(header) || fs_size > file_size) {
+        log_line(stderr, "[!] cramfs superblock size %u does not fit file size %zu",
+                 fs_size, file_size);
+        return -1;
+    }
+    return 0;
+}
+
+/*
+ * The updater binary and libssl/libcrypto are mapped from /usr, which is
+ * lazily unmounted and then erased. Lock every mapped page in RAM first so
+ * no page-in can hit erased flash during erase/write/verify.
+ */
+static int lock_updater_memory(void) {
+    if (mlockall(MCL_CURRENT | MCL_FUTURE) != 0) {
+        log_line(stderr, "[!] mlockall failed: %s; refusing to erase %s",
+                 strerror(errno), FLASH_DEVICE);
+        return -1;
+    }
+    log_line(stderr, "[*] updater memory locked before erasing %s", FLASH_DEVICE);
+    return 0;
+}
+
 static int flash_file(const char *image_path, size_t image_size,
                       const char *expected_md5, bool reboot_after,
                       bool *flash_touched) {
@@ -937,6 +1007,11 @@ static int flash_file(const char *image_path, size_t image_size,
     }
     erase_len = (uint32_t)(((image_size + mtd.erasesize - 1) / mtd.erasesize) * mtd.erasesize);
 
+    if (lock_updater_memory() != 0) {
+        close(image_fd);
+        close(flash_fd);
+        return -1;
+    }
     if (ota_guard_write_state("FLASHING", false) != 0) {
         close(image_fd);
         close(flash_fd);
@@ -1085,12 +1160,42 @@ static int fetch_latest_release(const char *repo, char *tag, size_t tag_size) {
     return parse_latest_tag(body.data, tag, tag_size);
 }
 
+/*
+ * --repo-exists: does the GitHub repository answer at all? Releases are not
+ * required. Exit codes: 0 found (HTTP 200, redirects followed), 3 not found
+ * (HTTP 404), 1 any other error.
+ */
+#define REPO_EXISTS_FOUND 0
+#define REPO_EXISTS_ERROR 1
+#define REPO_EXISTS_NOT_FOUND 3
+#define REPO_EXISTS_TIMEOUT_SECONDS 10
+
+static int repo_exists_at(const char *url) {
+    if (fetch_url(url, NULL, NULL, NULL, NULL, 0, 0) == 0) {
+        return REPO_EXISTS_FOUND;
+    }
+    return last_http_status == 404 ? REPO_EXISTS_NOT_FOUND : REPO_EXISTS_ERROR;
+}
+
+static int check_repo_exists(const char *repo) {
+    char api_url[512];
+    int rc;
+
+    snprintf(api_url, sizeof(api_url), "https://api.github.com/repos/%s", repo);
+    rc = repo_exists_at(api_url);
+    log_line(stderr, "[*] repo %s: %s", repo,
+             rc == REPO_EXISTS_FOUND ? "found" :
+             rc == REPO_EXISTS_NOT_FOUND ? "not found" : "could not verify");
+    return rc;
+}
+
 int main(int argc, char **argv) {
     const char *conf_file = DEFAULT_CONF;
     const char *update_file = DEFAULT_UPDATE_FILE;
     const char *install_image = NULL;
     const char *install_expected_md5 = NULL;
     const char *repo = DEFAULT_REPO;
+    const char *repo_exists = NULL;
     bool force = false;
     bool reboot_after = true;
     bool status_only = false;
@@ -1117,10 +1222,11 @@ int main(int argc, char **argv) {
         { "expected-md5", required_argument, NULL, 'm' },
         { "status", no_argument, NULL, 's' },
         { "test-watchdog-guard", no_argument, NULL, 'T' },
+        { "repo-exists", required_argument, NULL, 'E' },
         { 0, 0, 0, 0 }
     };
 
-    while ((opt = getopt_long(argc, argv, "c:r:fno:i:m:sT", long_opts, NULL)) != -1) {
+    while ((opt = getopt_long(argc, argv, "c:r:fno:i:m:sTE:", long_opts, NULL)) != -1) {
         switch (opt) {
         case 'c':
             conf_file = optarg;
@@ -1149,10 +1255,20 @@ int main(int argc, char **argv) {
         case 'T':
             test_watchdog_guard = true;
             break;
+        case 'E':
+            repo_exists = optarg;
+            break;
         default:
-            fprintf(stderr, "usage: %s [--config FILE] [--repo OWNER/REPO] [--force] [--no-reboot] [--output FILE] [--image FILE --expected-md5 MD5] [--status] [--test-watchdog-guard]\n", basename_const(argv[0]));
+            fprintf(stderr, "usage: %s [--config FILE] [--repo OWNER/REPO] [--force] [--no-reboot] [--output FILE] [--image FILE --expected-md5 MD5] [--status] [--test-watchdog-guard] [--repo-exists OWNER/REPO]\n", basename_const(argv[0]));
             return 2;
         }
+    }
+
+    if (repo_exists) {
+        /* Bounded: SIGALRM ends a stalled lookup, which the caller treats as
+         * "could not verify". */
+        alarm(REPO_EXISTS_TIMEOUT_SECONDS);
+        return check_repo_exists(repo_exists);
     }
 
     resolve_watchdog_device(conf_file, watchdog_device, sizeof(watchdog_device));
@@ -1179,6 +1295,9 @@ int main(int argc, char **argv) {
         }
         if (st.st_size <= 0 || (size_t)st.st_size > MAX_IMAGE_SIZE) {
             log_line(stderr, "[!] invalid image size: %ld", (long)st.st_size);
+            return 1;
+        }
+        if (validate_cramfs_image(install_image, (size_t)st.st_size) != 0) {
             return 1;
         }
         if (read_md5sum_file(install_image, local_md5) != 0 ||
@@ -1294,6 +1413,10 @@ int main(int argc, char **argv) {
         if (downloaded_size == 0 || downloaded_size > MAX_IMAGE_SIZE) {
             unlink(update_file);
             log_line(stderr, "[!] downloaded image size is invalid: %zu", downloaded_size);
+            return 1;
+        }
+        if (validate_cramfs_image(update_file, downloaded_size) != 0) {
+            unlink(update_file);
             return 1;
         }
         log_line(stderr, "[*] download verified md5=%s bytes=%zu", downloaded_md5, downloaded_size);

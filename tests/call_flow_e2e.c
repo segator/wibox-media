@@ -174,6 +174,35 @@ static int scenario_sip_failure(call_session_t* session) {
     return 0;
 }
 
+/* Target answers 404 (no SIP client): the ring stays until the handset. */
+static int scenario_sip_rejected_ring_continues(call_session_t* session) {
+    call_session_event_t event;
+    char id[CALL_SESSION_ID_SIZE];
+
+    CHECK(call_session_start(session, "physical_panel", "ringing", "ringing",
+                             "none", "alarm-report", 8000, &event) == 1,
+          "rejected SIP flow did not start");
+    snprintf(id, sizeof(id), "%s", event.call_id);
+    CHECK(call_session_record(session, "sip_calling", "ringing", "sip",
+                              "outgoing-call", 0, 8001, &event) == 1,
+          "missing SIP call attempt");
+    CHECK(call_session_record(session, "sip_failed", "ringing", "none",
+                              "sip-leg-ended-ring-continues", 0, 8001, &event) == 1,
+          "missing non-terminal SIP rejection");
+    CHECK(expect_event(&event, id, 3, "sip_failed", "ringing", "none", 0) == 0,
+          "SIP rejection ended the ring");
+    CHECK(call_session_is_active(session), "ring ended with the SIP leg");
+    CHECK(call_session_record(session, "physical_handset_answered", "idle",
+                              "physical_handset", "PHYSICAL_HANDSET_ANSWERED", 1,
+                              8009, &event) == 1,
+          "missing handset answer");
+    CHECK(expect_event(&event, id, 4, "physical_handset_answered", "idle",
+                       "physical_handset", 1) == 0,
+          "invalid handset terminal event");
+    puts("SCENARIO sip_rejected_ring_continues PASS");
+    return 0;
+}
+
 static int scenario_incoming_sip(call_session_t* session) {
     call_session_event_t event;
     char id[CALL_SESSION_ID_SIZE];
@@ -207,11 +236,12 @@ int main(void) {
         scenario_developer_simulation(&session) != 0 ||
         scenario_repeated_ring(&session) != 0 ||
         scenario_sip_failure(&session) != 0 ||
+        scenario_sip_rejected_ring_continues(&session) != 0 ||
         scenario_incoming_sip(&session) != 0) {
         call_session_destroy(&session);
         return 1;
     }
     call_session_destroy(&session);
-    puts("RESULT call_flow_e2e PASS scenarios=7");
+    puts("RESULT call_flow_e2e PASS scenarios=8");
     return 0;
 }

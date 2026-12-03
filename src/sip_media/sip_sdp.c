@@ -3,6 +3,33 @@
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
+#include <ctype.h>
+
+static char h264_profile_level_id[8] = "42e01e";
+
+static int is_profile_level_id(const char *value)
+{
+    int i;
+
+    if (!value) return 0;
+    for (i = 0; i < 6; i++) {
+        if (!isxdigit((unsigned char)value[i])) return 0;
+    }
+    return value[6] == '\0';
+}
+
+void sip_sdp_set_h264_profile_level_id(const char *profile_level_id)
+{
+    if (is_profile_level_id(profile_level_id)) {
+        snprintf(h264_profile_level_id, sizeof(h264_profile_level_id), "%.6s",
+                 profile_level_id);
+    }
+}
+
+const char *sip_sdp_h264_profile_level_id(void)
+{
+    return h264_profile_level_id;
+}
 
 static int parse_payload_type(const char *sdp_content, const char *media_name,
                               const char *codec_name)
@@ -62,10 +89,11 @@ int sip_sdp_build(const char *local_ip, int local_rtp_port,
         written = snprintf(out + len, out_size - (size_t)len,
                            "m=video %d RTP/AVP %d\r\n"
                            "a=rtpmap:%d H264/90000\r\n"
-                           "a=fmtp:%d packetization-mode=1;profile-level-id=42e01e\r\n"
+                           "a=fmtp:%d packetization-mode=1;profile-level-id=%s\r\n"
                            "a=sendonly\r\n",
                            local_video_rtp_port, video_payload_type,
-                           video_payload_type, video_payload_type);
+                           video_payload_type, video_payload_type,
+                           h264_profile_level_id);
         if (written < 0 || (size_t)written >= out_size - (size_t)len) return -1;
     }
     return 0;
@@ -90,7 +118,7 @@ int sip_sdp_parse(const char *sdp_content, int *remote_rtp_port,
         int port;
         char protocol[32] = "";
         if (sscanf(media_line, "m=audio %d %31s", &port, protocol) == 2 &&
-            strstr(protocol, "RTP") != NULL) {
+            strstr(protocol, "RTP") != NULL && port > 0 && port <= 65535) {
             *remote_rtp_port = port;
         }
     }
@@ -100,7 +128,7 @@ int sip_sdp_parse(const char *sdp_content, int *remote_rtp_port,
         int port;
         char protocol[32] = "";
         if (sscanf(media_line, "m=video %d %31s", &port, protocol) == 2 &&
-            strstr(protocol, "RTP") != NULL && port > 0) {
+            strstr(protocol, "RTP") != NULL && port > 0 && port <= 65535) {
             *remote_video_rtp_port = port;
         }
     }

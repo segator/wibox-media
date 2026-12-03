@@ -12,8 +12,6 @@ wifi_led red
 ifconfig eth0 up
 ifconfig eth0 192.168.1.10
 
-telnetd &
-
 # copy etc as writable
 cp -Rdpf /etc /var/etc
 mount --bind /var/etc /etc
@@ -24,14 +22,22 @@ if [ -e "${P}/etc" ]; then
 fi
 done
 
+# Root telnet is only a recovery fallback: start it when Dropbear is missing
+# or fails, or when explicitly requested with /mnt/mtd/telnet_enabled.
+SSH_STARTED=0
 if command -v dropbear >/dev/null; then
   mkdir -p /mnt/mtd/dropbear
-  dropbear -R
-
-  if [ "$?" = 0 ]; then
+  if dropbear -R; then
     echo "dropbear enabled"
-    killall telnetd
+    SSH_STARTED=1
   fi
+fi
+if [ -f /mnt/mtd/telnet_enabled ]; then
+  echo "telnetd enabled by /mnt/mtd/telnet_enabled"
+  telnetd &
+elif [ "$SSH_STARTED" != 1 ]; then
+  echo "dropbear unavailable; starting telnetd as recovery fallback"
+  telnetd &
 fi
 
 for DIR in lock run fat32_0 cloud wifi; do
@@ -78,16 +84,19 @@ touch /tmp/heartbeat.lock
 # cron
 CRONTABS="/var/spool/cron/crontabs"
 mkdir -p ${CRONTABS}
+# Periodic reboot: default Saturday 03:15, configurable in /mnt/mtd/reboot_schedule
+/usr/bin/reboot_schedule.sh /mnt/mtd/reboot_schedule >> ${CRONTABS}/root
 cat << EOF >> ${CRONTABS}/root
-15 3 * * 6 reboot
 */10 * * * * /usr/bin/heartbeat.sh
-0 * * * * ntpd -q -p pool.ntp.org
+0 * * * * /sbin/ntpd -q -p pool.ntp.org
 * * * * * dmesg -c | grep -v RTL871X >> /var/messages
 EOF
 if [ -f "/mnt/mtd/crontab" ]; then
   cat /mnt/mtd/crontab >> ${CRONTABS}/root
 fi
 crond -b
+# Sync the clock once after boot (Wi-Fi needs a moment); cron PATH lacks /sbin, hence the full path.
+( sleep 60; /sbin/ntpd -q -p pool.ntp.org ) >/dev/null 2>&1 &
 
 # get settings from uboot
 RUN_SOFIA=$(strings /dev/mtdblock1 | grep -E "^sofia=" | cut -d '=' -f2)

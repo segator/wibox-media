@@ -21,11 +21,14 @@ TARGETS = {
     "uart_protocol.c": (98.0, 90.0),
     "sip_sdp.c": (98.0, 85.0),
     "sip_calling.c": (90.0, 70.0),
+    "sip_acl.c": (95.0, 85.0),
+    "keyframe_request.c": (95.0, 85.0),
     "intercom.c": (95.0, 85.0),
     "prometheus.c": (80.0, 60.0),
     "rtsp_stream.c": (75.0, 60.0),
     "audio_hw.c": (95.0, 85.0),
     "video_worker.c": (98.0, 95.0),
+    "video_osd.c": (95.0, 85.0),
     "h264_annexb.c": (97.0, 88.0),
     "snapshot_file.c": (98.0, 88.0),
     "firmware_update.c": (60.0, 45.0),
@@ -114,11 +117,17 @@ def main():
         h264_object = build / "h264_annexb.o"
         snapshot_file_object = build / "snapshot_file.o"
         watchdog_object = build / "hardware_watchdog.o"
+        sip_acl_object = build / "sip_acl.o"
+        keyframe_object = build / "keyframe_request.o"
+        video_osd_object = build / "video_osd.o"
         compile_object("src/sip_media/call_session.c", call_object, ["-pthread"])
         compile_object("src/sip_media/config.c", config_object)
         compile_object("src/sip_media/runtime_config.c", runtime_config_object)
         compile_object("src/sip_media/uart_protocol.c", uart_protocol_object)
         compile_object("src/sip_media/sip_sdp.c", sip_sdp_object)
+        compile_object("src/sip_media/sip_acl.c", sip_acl_object)
+        compile_object("src/sip_media/keyframe_request.c", keyframe_object)
+        compile_object("src/sip_media/video_osd.c", video_osd_object, ["-pthread"])
         compile_object("src/sip_media/intercom.c", intercom_object)
         compile_object("src/sip_media/prometheus.c", prometheus_object, [
             "-pthread", '-DWIBOX_VERSION="coverage-test"',
@@ -152,6 +161,9 @@ def main():
         sip_media_test = build / "sip-media-test"
         firmware_update_test = build / "firmware-update-test"
         watchdog_test = build / "hardware-watchdog-test"
+        sip_acl_test = build / "sip-acl-test"
+        keyframe_test = build / "keyframe-request-test"
+        video_osd_test = build / "video-osd-test"
         compile_test("tests/call_flow_e2e.c", [call_object], call_flow, ["-pthread"])
         compile_test("tests/call_session_edge_test.c", [call_object], call_edge,
                      ["-pthread"])
@@ -161,6 +173,11 @@ def main():
         compile_test("tests/uart_protocol_test.c", [uart_protocol_object],
                      uart_protocol_test)
         compile_test("tests/sip_sdp_test.c", [sip_sdp_object], sip_sdp_test)
+        compile_test("tests/sip_acl_test.c", [sip_acl_object], sip_acl_test)
+        compile_test("tests/keyframe_request_test.c", [keyframe_object],
+                     keyframe_test)
+        compile_test("tests/video_osd_test.c", [video_osd_object], video_osd_test,
+                     ["-pthread"])
         compile_test("tests/sip_calling_mock_test.c",
                      ["tests/fake_pjsip.c", sip_sdp_object], sip_calling_test,
                      ["-Itests/fakes"])
@@ -168,7 +185,8 @@ def main():
                      ["tests/fake_pjsip.c", "src/sip_media/config.c",
                       "src/sip_media/runtime_config.c",
                       "src/sip_media/call_session.c",
-                      "src/sip_media/uart_protocol.c"],
+                      "src/sip_media/uart_protocol.c",
+                      sip_acl_object, keyframe_object, video_osd_object],
                      sip_media_test, ["-pthread", "-Itests/fakes"])
         compile_test("tests/intercom_hw_mock_test.c", [intercom_object],
                      intercom_test, ["-Wl,--wrap=access", "-Wl,--wrap=open",
@@ -193,7 +211,7 @@ def main():
                      ["-pthread", "-Isrc", "-Wl,--wrap=open", "-Wl,--wrap=write",
                       "-Wl,--wrap=close", "-Wl,--wrap=ioctl",
                       "-Wl,--wrap=umount2", "-Wl,--wrap=fsync",
-                      "-Wl,--wrap=reboot"])
+                      "-Wl,--wrap=reboot", "-Wl,--wrap=mlockall"])
         compile_test("tests/hardware_watchdog_mock_test.c", [watchdog_object],
                      watchdog_test, ["-pthread", "-Wl,--wrap=open",
                                      "-Wl,--wrap=fcntl", "-Wl,--wrap=ioctl",
@@ -206,6 +224,9 @@ def main():
         run([runtime_config_test])
         run([uart_protocol_test])
         run([sip_sdp_test])
+        run([sip_acl_test])
+        run([keyframe_test])
+        run([video_osd_test])
         run([sip_calling_test])
         run([sip_media_test])
         run([intercom_test])
@@ -239,6 +260,9 @@ def main():
             build / "h264_annexb.gcno",
             build / "snapshot_file.gcno",
             build / "hardware_watchdog.gcno",
+            build / "sip_acl.gcno",
+            build / "keyframe_request.gcno",
+            build / "video_osd.gcno",
         ]
         sip_calling_gcno = list(build.glob("*sip_calling_mock_test.gcno"))
         if len(sip_calling_gcno) != 1:

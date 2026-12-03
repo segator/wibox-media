@@ -339,14 +339,29 @@ static void test_incoming_lifecycle(void) {
     remove_call_id(&wrong);
     CHECK(sip_calling_handle_incoming_ack(&wrong.rx) == PJ_EINVAL);
 
+    /* An ACK with the right Call-ID but wrong tags is not our dialog. */
     init_fixture(&ack, 0, "incoming-1", "", "", NULL, NULL, NULL,
                  "203.0.113.30");
+    CHECK(sip_calling_handle_incoming_ack(&ack.rx) == PJ_EINVAL);
+    CHECK(sip_calling_get_state() == SIP_CALL_STATE_INCOMING);
+    init_fixture(&ack, 0, "incoming-1", "from-tag", current_session.local_tag_buf,
+                 NULL, NULL, NULL, "203.0.113.30");
     CHECK(sip_calling_handle_incoming_ack(&ack.rx) == PJ_SUCCESS);
     CHECK(sip_calling_get_state() == SIP_CALL_STATE_ESTABLISHED);
     CHECK(audio_callback_count == 1);
 
+    /* re-INVITE (e.g. Asterisk session refresh) inside the dialog. */
+    invite.to.tag = string_ref(current_session.local_tag_buf);
+    fake_response_sent = 0;
     CHECK(sip_calling_handle_incoming_invite(&invite.rx) == PJ_SUCCESS);
     CHECK(sip_calling_get_state() == SIP_CALL_STATE_ESTABLISHED);
+    CHECK(fake_response_sent == 1);
+    /* Same Call-ID with a forged From tag is rejected without a new call. */
+    invite.from.tag = string_ref("forged-tag");
+    CHECK(sip_calling_handle_incoming_invite(&invite.rx) == PJ_EBUSY);
+    CHECK(fake_last_stateless_status == 481);
+    CHECK(sip_calling_get_state() == SIP_CALL_STATE_ESTABLISHED);
+    invite.from.tag = string_ref("from-tag");
     init_fixture(&wrong, 0, "incoming-2", "other", "", "sip:other@example.test",
                  NULL, NULL, "203.0.113.31");
     CHECK(sip_calling_handle_incoming_invite(&wrong.rx) == PJ_EBUSY);
@@ -356,6 +371,12 @@ static void test_incoming_lifecycle(void) {
     CHECK(fake_last_stateless_status == 481);
     remove_call_id(&wrong);
     CHECK(sip_calling_handle_incoming_bye(&wrong.rx) == PJ_EINVAL);
+    /* BYE with the right Call-ID but a forged From tag is refused. */
+    init_fixture(&wrong, 0, "incoming-1", "forged-tag", current_session.local_tag_buf,
+                 NULL, NULL, NULL, "203.0.113.30");
+    CHECK(sip_calling_handle_incoming_bye(&wrong.rx) == PJ_EINVAL);
+    CHECK(fake_last_stateless_status == 481);
+    CHECK(sip_calling_get_state() == SIP_CALL_STATE_ESTABLISHED);
     CHECK(sip_calling_handle_incoming_bye(&ack.rx) == PJ_SUCCESS);
     CHECK(sip_calling_get_state() == SIP_CALL_STATE_IDLE);
     CHECK(fake_last_stateless_status == 200);
@@ -373,11 +394,18 @@ static void test_incoming_collisions_and_failures(void) {
     CHECK(sip_calling_handle_incoming_invite(&invite.rx) == PJ_SUCCESS);
     CHECK(fake_cancel_sent == 1);
     CHECK(sip_calling_get_state() == SIP_CALL_STATE_INCOMING);
-    init_fixture(&cancel, 0, "incoming-priority", "", "", NULL, NULL, NULL,
+    init_fixture(&cancel, 0, "incoming-priority", "forged", "", NULL, NULL, NULL,
+                 "203.0.113.40");
+    CHECK(sip_calling_handle_incoming_cancel(&cancel.rx) == PJ_EINVAL);
+    CHECK(fake_last_stateless_status == 481);
+    CHECK(sip_calling_get_state() == SIP_CALL_STATE_INCOMING);
+    init_fixture(&cancel, 0, "incoming-priority", "from", "", NULL, NULL, NULL,
                  "203.0.113.40");
     CHECK(sip_calling_handle_incoming_cancel(&cancel.rx) == PJ_SUCCESS);
     CHECK(sip_calling_get_state() == SIP_CALL_STATE_IDLE);
-    CHECK(sip_calling_handle_incoming_cancel(&cancel.rx) == PJ_SUCCESS);
+    /* Once idle there is no dialog left to cancel. */
+    CHECK(sip_calling_handle_incoming_cancel(&cancel.rx) == PJ_EINVAL);
+    CHECK(fake_last_stateless_status == 481);
 
     fresh_module();
     fake_create_response_status = -21;
@@ -393,8 +421,10 @@ static void test_incoming_collisions_and_failures(void) {
     CHECK(sip_calling_handle_incoming_invite(&invite.rx) == PJ_SUCCESS);
     current_session.state = SIP_CALL_STATE_ESTABLISHED;
     fake_create_response_status = -23;
+    invite.to.tag = string_ref(current_session.local_tag_buf);
     CHECK(sip_calling_handle_incoming_invite(&invite.rx) == PJ_SUCCESS);
     CHECK(fake_last_stateless_status == 200);
+    invite.to.tag = string_ref("");
 
     fresh_module();
     CHECK(sip_calling_handle_incoming_invite(&invite.rx) == PJ_SUCCESS);
@@ -402,6 +432,102 @@ static void test_incoming_collisions_and_failures(void) {
     CHECK(sip_calling_handle_incoming_ack(&cancel.rx) == PJ_EINVAL);
     current_session.state = SIP_CALL_STATE_ESTABLISHED;
     CHECK(sip_calling_handle_incoming_ack(&invite.rx) == PJ_EINVAL);
+    sip_calling_cleanup();
+}
+
+static void test_outgoing_dialog_matching(void) {
+    rx_fixture_t response;
+    rx_fixture_t request;
+    const char *answer =
+        "v=0\r\nc=IN IP4 198.51.100.40\r\n"
+        "m=audio 5000 RTP/AVP 8 101\r\n";
+    char local_tag[64];
+
+    fresh_module();
+    CHECK(sip_calling_make_call() == PJ_SUCCESS);
+    snprintf(local_tag, sizeof(local_tag), "%s", current_session.local_tag_buf);
+
+    /* Early dialog: remote tag unknown, Call-ID and our tag are enough. */
+    init_fixture(&request, 0, current_session.call_id_buf, "pbx-tag", local_tag,
+                 NULL, NULL, NULL, "198.51.100.40");
+    CHECK(sip_calling_request_in_dialog(&request.rx, PJ_TRUE));
+
+    init_fixture(&response, 200, current_session.call_id_buf, local_tag, "pbx-tag",
+                 "sip:portal@example.test", "sip:pbx@198.51.100.40:5060",
+                 answer, "198.51.100.40");
+    CHECK(sip_calling_handle_response(&response.rx));
+    CHECK(sip_calling_get_state() == SIP_CALL_STATE_ESTABLISHED);
+
+    /* In-dialog request from the PBX (INFO/BYE/re-INVITE share this check). */
+    init_fixture(&request, 0, current_session.call_id_buf, "pbx-tag", local_tag,
+                 NULL, NULL, NULL, "198.51.100.40");
+    CHECK(sip_calling_request_in_dialog(&request.rx, PJ_TRUE));
+    request.to.tag = string_ref("other");
+    CHECK(!sip_calling_request_in_dialog(&request.rx, PJ_TRUE));
+    CHECK(sip_calling_request_in_dialog(&request.rx, PJ_FALSE));
+    request.to.tag = string_ref(local_tag);
+    request.from.tag = string_ref("");
+    CHECK(!sip_calling_request_in_dialog(&request.rx, PJ_TRUE));
+    request.msg.headers[PJSIP_H_FROM] = NULL;
+    CHECK(!sip_calling_request_in_dialog(&request.rx, PJ_TRUE));
+    init_fixture(&request, 0, "unrelated-call", "pbx-tag", local_tag,
+                 NULL, NULL, NULL, "198.51.100.40");
+    CHECK(!sip_calling_request_in_dialog(&request.rx, PJ_TRUE));
+    CHECK(!sip_calling_request_in_dialog(NULL, PJ_TRUE));
+
+    /* Asterisk re-INVITE for our outgoing call is answered in-dialog. */
+    init_fixture(&request, 0, current_session.call_id_buf, "pbx-tag", local_tag,
+                 NULL, NULL, answer, "198.51.100.40");
+    fake_response_sent = 0;
+    CHECK(sip_calling_handle_incoming_invite(&request.rx) == PJ_SUCCESS);
+    CHECK(fake_response_sent == 1);
+    CHECK(sip_calling_get_state() == SIP_CALL_STATE_ESTABLISHED);
+
+    /* BYE from the PBX ends the call. */
+    CHECK(sip_calling_handle_incoming_bye(&request.rx) == PJ_SUCCESS);
+    CHECK(sip_calling_get_state() == SIP_CALL_STATE_IDLE);
+    CHECK(!sip_calling_request_in_dialog(&request.rx, PJ_TRUE));
+    sip_calling_cleanup();
+}
+
+static void test_incoming_calls_disabled(void) {
+    rx_fixture_t invite;
+    rx_fixture_t reinvite;
+    rx_fixture_t response;
+    char local_tag[64];
+
+    fresh_module();
+    sip_calling_set_incoming_calls_enabled(0);
+    init_fixture(&invite, 0, "unsolicited", "from", "",
+                 "sip:visitor@example.test", NULL, NULL, "203.0.113.70");
+    CHECK(sip_calling_handle_incoming_invite(&invite.rx) == PJ_EBUSY);
+    CHECK(fake_last_stateless_status == 603);
+    CHECK(sip_calling_get_state() == SIP_CALL_STATE_IDLE);
+    CHECK(audio_callback_count == 0);
+
+    /* A pending outgoing call is not cancelled by a declined INVITE. */
+    CHECK(sip_calling_make_call() == PJ_SUCCESS);
+    CHECK(sip_calling_handle_incoming_invite(&invite.rx) == PJ_EBUSY);
+    CHECK(fake_last_stateless_status == 603);
+    CHECK(fake_cancel_sent == 0);
+    CHECK(sip_calling_get_state() == SIP_CALL_STATE_CALLING);
+
+    /* Re-INVITEs of the outgoing call keep working. */
+    snprintf(local_tag, sizeof(local_tag), "%s", current_session.local_tag_buf);
+    init_fixture(&response, 200, current_session.call_id_buf, local_tag, "pbx",
+                 "sip:portal@example.test", NULL, "v=0\r\n", "198.51.100.40");
+    CHECK(sip_calling_handle_response(&response.rx));
+    init_fixture(&reinvite, 0, current_session.call_id_buf, "pbx", local_tag,
+                 NULL, NULL, NULL, "198.51.100.40");
+    CHECK(sip_calling_handle_incoming_invite(&reinvite.rx) == PJ_SUCCESS);
+    CHECK(sip_calling_get_state() == SIP_CALL_STATE_ESTABLISHED);
+
+    /* Re-enabling restores auto-answer; init resets to enabled. */
+    sip_calling_set_incoming_calls_enabled(1);
+    CHECK(incoming_calls_enabled == 1);
+    sip_calling_set_incoming_calls_enabled(0);
+    fresh_module();
+    CHECK(incoming_calls_enabled == 1);
     sip_calling_cleanup();
 }
 
@@ -432,6 +558,8 @@ int main(void) {
     test_outgoing_failures_and_timeout();
     test_incoming_lifecycle();
     test_incoming_collisions_and_failures();
+    test_outgoing_dialog_matching();
+    test_incoming_calls_disabled();
     test_long_dialog_fields_and_cleanup();
     puts("RESULT sip_calling_mock PASS");
     return 0;

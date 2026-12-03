@@ -15,15 +15,42 @@ The updater:
 - queries the latest GitHub release from `firmware_update_repo`;
 - downloads `wibox-media-${VERSION}.img` to `/tmp/update.img`;
 - downloads `MD5SUMS`;
-- verifies the downloaded image;
-- unmounts `/usr`;
+- verifies the downloaded image against `MD5SUMS` (the `SHA256SUMS` file of a
+  release is for people, the updater does not read it) and checks that it is a
+  cramfs image that fits `mtd4`;
+- stops the media daemon and unmounts `/usr`;
 - erases and writes `/dev/mtd4` through the MTD character device;
 - verifies flashed bytes against the expected MD5;
 - reboots when verification succeeds.
 
 Do not use `dd` to `/dev/mtdblock4` for routine automatic updates. The updater
 uses the MTD character device because block-device writes can appear valid
-before reboot and still leave corrupted cramfs blocks afterwards.
+before reboot and still leave corrupted cramfs blocks afterwards. In
+particular, `dd` through `mtdblock4` can lose the last partial 64 KiB erase
+block of the image ([#57](https://github.com/segator/wibox-media/issues/57)).
+The updater erases every erase block the image touches, writes through
+`/dev/mtd4` and checks the MD5 by reading `/dev/mtd4` back, so it is not
+affected and needs no padding.
+
+## Upgrading From v0.18.x
+
+- If another host calls the WiBox (Scrypted talk-back, a softphone) and the
+  WiBox does not call out (`sip_outgoing_call_enabled=0`), set **SIP Allowed
+  Peers** to that host's IP before or right after upgrading. Otherwise its calls
+  get `403`, and the log says why. With outgoing SIP on and the PBX in
+  `outgoing_call_target` as the caller, nothing changes.
+- For HomeKit via Scrypted, set **SIP Incoming Requires Ring Within** to `90000`
+  and **SIP Incoming Blocked After Hang-up** to `10000`.
+- The developer simulated `DING` no longer opens the panel line by default.
+- Boot telnet starts only if Dropbear fails, or when `/mnt/mtd/telnet_enabled`
+  exists.
+- The weekly Saturday 03:15 reboot is kept; change it in
+  `/mnt/mtd/reboot_schedule`.
+- The **Call Hang Up on Door Unlock** switch works from Home Assistant. In
+  v0.18.x its command topic was not subscribed.
+- Release images are padded with `0xff` to a 64 KiB multiple plus one spare
+  64 KiB block, so a first-install `dd` cannot lose the end of the image
+  (upstream issue #57). The published MD5 covers the padded file.
 
 ## Configuration
 
@@ -38,6 +65,33 @@ firmware_update_repo=segator/wibox-media
 entities in MQTT/Home Assistant.
 
 `firmware_update_repo` must be `owner/repo`. The default points to this project.
+It can also be set from Home Assistant (`Firmware Update Repository`); the
+repository must then exist on GitHub (`firmware_update --repo-exists
+owner/repo` exits 0 when found, 3 when not found, 1 on any other error).
+
+## Updates From A Fork
+
+To follow a fork's releases instead of this project's, set **Firmware Update
+Repository** in Home Assistant (Maintenance device) to the fork, for example
+`your-user/wibox-media`. The value is saved to `sip_media.conf` and an update
+check runs right away. Invalid or nonexistent repositories are rejected and the
+previous value stays. Set it back to `segator/wibox-media` to return.
+
+The fork must publish releases the same way: a `vX.Y.Z` tag with
+`wibox-media-vX.Y.Z.img` and `MD5SUMS` attached. The repository's Firmware
+workflow builds and attaches them when a release is published. Release Please
+opens release PRs with `RELEASE_PLEASE_TOKEN` when that secret exists, and with
+the workflow's `GITHUB_TOKEN` otherwise. GitHub does not start other workflows
+for a release created with `GITHUB_TOKEN`, so in that case the release has no
+image until you run the Firmware workflow on the tag yourself:
+
+```sh
+gh workflow run firmware.yml --ref vX.Y.Z -f tag=vX.Y.Z -f upload_to_release=true
+```
+
+The updater only reads the latest release's tag, so until the image is attached
+devices already report the new version. An install attempt then fails at the
+download step, before anything is flashed.
 
 ## Home Assistant
 
@@ -110,10 +164,29 @@ Install an image already present on the WiBox:
 /usr/bin/firmware_update --image /tmp/update.img --expected-md5 0123456789abcdef0123456789abcdef
 ```
 
+The file must be a cramfs image (magic and `Compressed ROMFS` signature, with a
+superblock size not larger than the file) of at most `0x00b10000` bytes, the
+`mtd4` size. Trailing padding, such as the `0xff` fill of release images or a
+full-partition dump, is accepted. Before erasing `mtd4` the updater locks its
+memory (`mlockall`), because its own binary and TLS libraries live in `/usr`;
+if that fails it stops without touching flash.
+
 Skip reboot after flashing, for controlled tests only:
 
 ```sh
 /usr/bin/firmware_update --no-reboot
+```
+
+With `--no-reboot` the WiBox keeps running without `/usr` and without the
+media daemon until the next boot, because both were stopped for the flash. It
+can drop off the network (the WiFi scripts live in `/usr`) until it is
+rebooted or power-cycled.
+
+Run it from SSH in its own session so it survives the daemon being stopped and
+the SSH session closing:
+
+```sh
+setsid /usr/bin/firmware_update </dev/null >/tmp/firmware_update.log 2>&1 &
 ```
 
 ## Troubleshooting

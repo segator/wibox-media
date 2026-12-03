@@ -33,6 +33,7 @@
 
 #include "../sip_media/h264_annexb.h"
 #include "../sip_media/snapshot_file.h"
+#include "../sip_media/video_osd.h"
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -41,6 +42,7 @@
 #include "adi_vi.h"
 #include "adi_vout.h"
 #include "adi_venc.h"
+#include "adi_osd.h"
 
 /* ================================================================
  * IOCTL definitions (type=0x76 SYS, type=0x65 VENC_ENCODE)
@@ -824,6 +826,116 @@ static void dump_annexb_frame(FILE **fout, const uint8_t *data, size_t len,
     }
 }
 
+/* ================================================================
+ * Video status overlay backend (GADI OSD).
+ * Plane 0 = stream 0 (the H.264 main stream sent over SIP/RTSP), area 0.
+ * Called from the capture loop only when the overlay changes; any error makes
+ * video_osd.c disable the overlay for the rest of the daemon run.
+ * ================================================================ */
+static GADI_SYS_HandleT osd_handle;
+static int osd_initialised;
+
+static void osd_area_params(GADI_OSD_AreaParamsT *ap, int enable,
+                            uint16_t width, uint16_t height)
+{
+    memset(ap, 0, sizeof(*ap));
+    ap->planeId = 0;
+    ap->areaId = 0;
+    ap->enable = enable ? 1 : 0;
+    ap->width = width;
+    ap->height = height;
+    ap->offsetX = VIDEO_OSD_OFFSET_X;
+    ap->offsetY = VIDEO_OSD_OFFSET_Y;
+}
+
+static int osd_gadi_open(void *ctx)
+{
+    GADI_ERR err;
+    (void)ctx;
+
+    err = gadi_osd_init();
+    if (err != GADI_OK && err != GADI_OSD_ERR_ALREADY_INITIALIZED) {
+        printf("[OSD] gadi_osd_init err=%d\n", err);
+        return -1;
+    }
+    osd_initialised = 1;
+    osd_handle = gadi_osd_open(&err);
+    if (err != GADI_OK || !osd_handle) {
+        printf("[OSD] gadi_osd_open err=%d\n", err);
+        return -1;
+    }
+    printf("[OSD] opened plane=0 area=0\n");
+    return 0;
+}
+
+static int osd_gadi_show(void *ctx, const video_osd_bitmap_t *bitmap)
+{
+    GADI_OSD_AreaParamsT ap;
+    GADI_OSD_BitMapAttrT bm;
+    GADI_ERR err;
+    (void)ctx;
+
+    /* Resize while disabled, load the band, then enable the area. */
+    osd_area_params(&ap, 0, bitmap->width, bitmap->height);
+    err = gadi_osd_set_area_params(osd_handle, &ap);
+    if (err != GADI_OK) {
+        printf("[OSD] set_area_params(disable) err=%d\n", err);
+        return -1;
+    }
+    osd_area_params(&ap, 1, bitmap->width, bitmap->height);
+    memset(&bm, 0, sizeof(bm));
+    bm.bitMapColorFmt = GADI_OSD_COLORFMT_RGB32;
+    bm.width = bitmap->width;
+    bm.height = bitmap->height;
+    bm.pitch = bitmap->pitch;
+    bm.alpha = 255;
+    bm.bitMapAddr = bitmap->pixels;
+    err = gadi_osd_load_bitmap(osd_handle, &ap, &bm);
+    if (err != GADI_OK) {
+        printf("[OSD] load_bitmap %ux%u err=%d\n", bitmap->width, bitmap->height, err);
+        return -1;
+    }
+    err = gadi_osd_set_area_params(osd_handle, &ap);
+    if (err != GADI_OK) {
+        printf("[OSD] set_area_params(enable) err=%d\n", err);
+        return -1;
+    }
+    printf("[OSD] showing %ux%u band\n", bitmap->width, bitmap->height);
+    return 0;
+}
+
+static int osd_gadi_hide(void *ctx)
+{
+    GADI_OSD_AreaParamsT ap;
+    GADI_ERR err;
+    (void)ctx;
+
+    if (!osd_handle) {
+        return 0;
+    }
+    osd_area_params(&ap, 0, 32, VIDEO_OSD_HEIGHT);
+    err = gadi_osd_set_area_params(osd_handle, &ap);
+    if (err != GADI_OK) {
+        printf("[OSD] set_area_params(hide) err=%d\n", err);
+        return -1;
+    }
+    printf("[OSD] hidden\n");
+    return 0;
+}
+
+static void osd_gadi_close(void *ctx)
+{
+    (void)ctx;
+    if (osd_handle) {
+        gadi_osd_close(osd_handle);
+        osd_handle = NULL;
+    }
+    if (osd_initialised) {
+        gadi_osd_exit();
+        osd_initialised = 0;
+    }
+}
+
 static int video_bridge_run_options(const struct video_bridge_options *opt)
 {
     const char *remote_ip;
@@ -854,7 +966,12 @@ static int video_bridge_run_options(const struct video_bridge_options *opt)
     int ret;
     int exit_code = 0;
     long long worker_start_ms = now_ms();
+    video_osd_driver_t osd;
+    static const video_osd_backend_t osd_backend = {
+        osd_gadi_open, osd_gadi_show, osd_gadi_hide, osd_gadi_close, NULL
+    };
 
+    video_osd_driver_init(&osd, &osd_backend);
     if (!opt) {
         return 1;
     }
@@ -1134,6 +1251,9 @@ static int video_bridge_run_options(const struct video_bridge_options *opt)
         if (poll_rtp_control(rtp_control_fd, &rtp, venc_handle, &worker_snapshot)) {
             force_idr_stream0("rtp-control");
         }
+        if (!snapshot_mode) {
+            video_osd_driver_tick(&osd, video_osd_now_ms());
+        }
 
         ret = get_stream_with_timeout(venc_handle, 0xFF, &st);
         if (ret < 0) { errors++; usleep(10000); continue; }
@@ -1309,6 +1429,7 @@ static int video_bridge_run_options(const struct video_bridge_options *opt)
     }
 
 stop:
+    video_osd_driver_stop(&osd);
     try_stop_stream();
 out:
     if (gfd >= 0) close(gfd);

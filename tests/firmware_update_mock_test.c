@@ -34,6 +34,9 @@ static int corrupt_after_close;
 static int reboot_fails;
 static int reboot_count;
 static int watchdog_ioctl_fails;
+static int mlockall_fails;
+static int mlockall_count;
+static int erase_count_at_mlock = -1;
 static uint32_t mock_mtd_size = 8192;
 static uint32_t mock_erase_size = 4096;
 static char ssl_response[4096];
@@ -168,6 +171,18 @@ int __wrap_fsync(int fd)
     return __real_fsync(fd);
 }
 
+int __wrap_mlockall(int flags)
+{
+    (void)flags;
+    mlockall_count++;
+    erase_count_at_mlock = erase_count;
+    if (mlockall_fails) {
+        errno = ENOMEM;
+        return -1;
+    }
+    return 0;
+}
+
 int __wrap_reboot(int command)
 {
     (void)command;
@@ -206,6 +221,9 @@ int SSL_write(SSL *ssl, const void *buf, int num) {
             ssl_response, sizeof(ssl_response),
             "HTTP/1.0 302 Found\r\nLocation: https://127.0.0.1:%d/loop\r\n\r\n",
             ssl_server_port);
+    } else if (strstr(request, "GET /missing ")) {
+        snprintf(ssl_response, sizeof(ssl_response), "HTTP/1.0 404 Not Found\r\n\r\n{}");
+        ssl_response_len = strlen(ssl_response);
     } else if (strstr(request, "GET /status ")) {
         snprintf(ssl_response, sizeof(ssl_response), "HTTP/1.0 503 Unavailable\r\n\r\n");
         ssl_response_len = strlen(ssl_response);
@@ -251,6 +269,9 @@ static void reset_injections(void)
     reboot_fails = 0;
     reboot_count = 0;
     watchdog_ioctl_fails = 0;
+    mlockall_fails = 0;
+    mlockall_count = 0;
+    erase_count_at_mlock = -1;
     mock_mtd_size = 8192;
     mock_erase_size = 4096;
     ssl_ctx_new_fails = 0;
@@ -374,6 +395,12 @@ static int test_flash_failures(void)
 
     reset_injections();
     CHECK(prepare_flash(expected_md5) == 0);
+    mlockall_fails = 1;
+    CHECK(flash_file(TEST_IMAGE, 5000, expected_md5, false, &touched) == -1 && !touched);
+    CHECK(erase_count == 0);
+
+    reset_injections();
+    CHECK(prepare_flash(expected_md5) == 0);
     erase_fail_at = 2;
     CHECK(flash_file(TEST_IMAGE, 5000, expected_md5, false, &touched) == -1 && touched);
 
@@ -406,6 +433,7 @@ static int test_flash_success(void)
     flash_fsync_errno = EINVAL;
     CHECK(flash_file(TEST_IMAGE, 5000, expected_md5, false, &touched) == 0);
     CHECK(touched && erase_count == 2 && guard_has_state("COMPLETE"));
+    CHECK(mlockall_count == 1 && erase_count_at_mlock == 0);
     CHECK(read_md5sum_prefix(FLASH_DEVICE, 5000, actual_md5) == 0);
     CHECK(strcasecmp(actual_md5, expected_md5) == 0);
 
@@ -458,6 +486,66 @@ static int test_guard_and_watchdog(void)
     CHECK(guard_has_state("FLASHING"));
     CHECK(ota_guard_begin("/tmp/no-watchdog-device") == -1);
     ota_guard_cancel();
+    return 0;
+}
+
+static int write_cramfs_file(const char *path, size_t file_size,
+                             uint32_t fs_size, uint32_t magic)
+{
+    unsigned char header[32];
+    FILE *output;
+    size_t index;
+
+    memset(header, 0, sizeof(header));
+    header[0] = (unsigned char)magic;
+    header[1] = (unsigned char)(magic >> 8);
+    header[2] = (unsigned char)(magic >> 16);
+    header[3] = (unsigned char)(magic >> 24);
+    header[4] = (unsigned char)fs_size;
+    header[5] = (unsigned char)(fs_size >> 8);
+    header[6] = (unsigned char)(fs_size >> 16);
+    header[7] = (unsigned char)(fs_size >> 24);
+    memcpy(header + 16, "Compressed ROMFS", 16);
+    output = fopen(path, "wb");
+    if (!output) return -1;
+    for (index = 0; index < file_size; index++) {
+        unsigned char byte = index < sizeof(header) ? header[index] : 0xff;
+        if (fwrite(&byte, 1, 1, output) != 1) {
+            fclose(output);
+            return -1;
+        }
+    }
+    return fclose(output);
+}
+
+static int test_cramfs_validation(void)
+{
+    char md5[33];
+    char *args[] = {"firmware_update", "--image", TEST_IMAGE,
+                    "--expected-md5", md5, "--no-reboot", NULL};
+
+    CHECK(write_cramfs_file(TEST_IMAGE, 4096, 4096, CRAMFS_MAGIC) == 0);
+    CHECK(validate_cramfs_image(TEST_IMAGE, 4096) == 0);
+    /* Padded image: superblock smaller than the file is accepted. */
+    CHECK(write_cramfs_file(TEST_IMAGE, 8192, 4000, CRAMFS_MAGIC) == 0);
+    CHECK(validate_cramfs_image(TEST_IMAGE, 8192) == 0);
+    /* Truncated image: superblock larger than the file. */
+    CHECK(write_cramfs_file(TEST_IMAGE, 4096, 5000, CRAMFS_MAGIC) == 0);
+    CHECK(validate_cramfs_image(TEST_IMAGE, 4096) == -1);
+    /* Wrong magic (e.g. squashfs or random data). */
+    CHECK(write_cramfs_file(TEST_IMAGE, 4096, 4096, 0x73717368U) == 0);
+    CHECK(validate_cramfs_image(TEST_IMAGE, 4096) == -1);
+    /* Size limits. */
+    CHECK(validate_cramfs_image(TEST_IMAGE, 16) == -1);
+    CHECK(validate_cramfs_image(TEST_IMAGE, MAX_IMAGE_SIZE + 1) == -1);
+    CHECK(validate_cramfs_image("/tmp/wibox-fw-test.missing", 4096) == -1);
+
+    /* --image with a correct MD5 but no cramfs magic stops before the guard. */
+    unlink(WIBOX_OTA_GUARD_PATH);
+    CHECK(read_md5sum_file(TEST_IMAGE, md5) == 0);
+    optind = 1;
+    CHECK(firmware_update_program_main(6, args) == 1);
+    CHECK(access(WIBOX_OTA_GUARD_PATH, F_OK) != 0);
     return 0;
 }
 
@@ -562,6 +650,23 @@ static int test_https_transport(void)
 
     local_url(url, sizeof(url), "loop");
     CHECK(download_text(url, &body) == -1);
+
+    /* --repo-exists: 200 (also after a redirect) found, 404 not found,
+     * anything else an error. */
+    local_url(url, sizeof(url), "ok");
+    CHECK(repo_exists_at(url) == REPO_EXISTS_FOUND);
+    local_url(url, sizeof(url), "redirect");
+    CHECK(repo_exists_at(url) == REPO_EXISTS_FOUND);
+    local_url(url, sizeof(url), "missing");
+    CHECK(repo_exists_at(url) == REPO_EXISTS_NOT_FOUND);
+    local_url(url, sizeof(url), "status");
+    CHECK(repo_exists_at(url) == REPO_EXISTS_ERROR);
+    local_url(url, sizeof(url), "malformed");
+    CHECK(repo_exists_at(url) == REPO_EXISTS_ERROR);
+    local_url(url, sizeof(url), "ok");
+    ssl_connect_fails = 1;
+    CHECK(repo_exists_at(url) == REPO_EXISTS_ERROR);
+    ssl_connect_fails = 0;
     close(listener);
     unlink("/tmp/wibox-ca-bundle.pem");
     return 0;
@@ -578,6 +683,7 @@ int main(void)
     CHECK(test_flash_success() == 0);
     CHECK(test_guard_and_watchdog() == 0);
     CHECK(test_operator_mode() == 0);
+    CHECK(test_cramfs_validation() == 0);
     CHECK(test_https_transport() == 0);
     unlink(WIBOX_OTA_GUARD_PATH);
     unlink(TEST_IMAGE);

@@ -4,10 +4,11 @@
 	docker docker-shell build build-media prepare-base test verify verify-image \
 	test-mqtt test-call-flow test-call-session-edge test-config test-runtime-config \
 	test-uart-protocol test-sip-sdp test-sip-calling test-sip-media-orchestration test-intercom test-prometheus test-rtsp \
-	test-audio-hw test-video-worker test-h264-annexb test-snapshot-file \
+	test-sip-acl test-keyframe-request test-image-tools test-boot-scripts \
+	test-audio-hw test-video-worker test-video-osd test-h264-annexb test-snapshot-file \
 	test-firmware-update test-hardware-watchdog test-app-watchdog \
 	test-runtime-contract test-spec-coverage test-device-contract \
-	test-watchdog test-wifi-portal coverage \
+	test-watchdog test-wifi-portal coverage verify-abi \
 	deploy-runtime verify-device verify-runtime verify-mqtt device-status \
 	build-inside extract patch pack clean help
 
@@ -41,11 +42,13 @@ build-media: prepare-base
 
 test: test-mqtt test-call-flow test-call-session-edge test-config \
 	test-runtime-config test-uart-protocol test-sip-sdp test-sip-calling \
+	test-sip-acl test-keyframe-request \
 	test-sip-media-orchestration test-intercom \
-	test-prometheus test-rtsp test-audio-hw test-video-worker \
+	test-prometheus test-rtsp test-audio-hw test-video-worker test-video-osd \
 	test-h264-annexb test-snapshot-file test-firmware-update \
 	test-hardware-watchdog test-app-watchdog test-runtime-contract \
-	test-spec-coverage test-device-contract test-watchdog test-wifi-portal
+	test-spec-coverage test-device-contract test-watchdog test-wifi-portal \
+	test-image-tools test-boot-scripts
 
 test-mqtt:
 	tests/mqtt_native_mock.py
@@ -92,6 +95,20 @@ test-sip-sdp:
 			tests/sip_sdp_test.c src/sip_media/sip_sdp.c -o "$$bin"; \
 		"$$bin"
 
+test-sip-acl:
+	@set -e; bin=/tmp/wibox_sip_acl_test; \
+		trap 'rm -f "$$bin"' EXIT; \
+		$(CC) -Wall -Wextra -Werror -std=gnu99 -Isrc/sip_media \
+			tests/sip_acl_test.c src/sip_media/sip_acl.c -o "$$bin"; \
+		"$$bin"
+
+test-keyframe-request:
+	@set -e; bin=/tmp/wibox_keyframe_request_test; \
+		trap 'rm -f "$$bin"' EXIT; \
+		$(CC) -Wall -Wextra -Werror -std=gnu99 -Isrc/sip_media \
+			tests/keyframe_request_test.c src/sip_media/keyframe_request.c -o "$$bin"; \
+		"$$bin"
+
 test-sip-calling:
 	@set -e; bin=/tmp/wibox_sip_calling_mock_test; \
 		trap 'rm -f "$$bin"' EXIT; \
@@ -102,13 +119,14 @@ test-sip-calling:
 
 test-sip-media-orchestration:
 	@set -e; bin=/tmp/wibox_sip_media_orchestration_test; \
-		trap 'rm -f "$$bin" /tmp/wibox-orchestration-test.pipe' EXIT; \
+		trap 'rm -f "$$bin" /tmp/wibox-orchestration-test.pipe /tmp/wibox-orchestration-monitor-line /tmp/wibox-orchestration-conf /tmp/wibox-orchestration-conf.tmp' EXIT; \
 		$(CC) -Wall -Wextra -Werror -std=gnu99 -pthread \
 			-Itests/fakes -Isrc/sip_media \
 			tests/sip_media_orchestration_test.c tests/fake_pjsip.c \
 			src/sip_media/config.c src/sip_media/runtime_config.c \
 			src/sip_media/call_session.c src/sip_media/uart_protocol.c \
-			-o "$$bin"; \
+			src/sip_media/sip_acl.c src/sip_media/keyframe_request.c \
+			src/sip_media/video_osd.c -o "$$bin"; \
 		"$$bin"
 
 test-intercom:
@@ -154,6 +172,13 @@ test-video-worker:
 			src/sip_media/video_worker.c -o "$$bin"; \
 		"$$bin"
 
+test-video-osd:
+	@set -e; bin=/tmp/wibox_video_osd_test; \
+		trap 'rm -f "$$bin"' EXIT; \
+		$(CC) -Wall -Wextra -Werror -std=gnu99 -pthread -Isrc/sip_media \
+			tests/video_osd_test.c src/sip_media/video_osd.c -o "$$bin"; \
+		"$$bin"
+
 test-h264-annexb:
 	@set -e; bin=/tmp/wibox_h264_annexb_test; \
 		trap 'rm -f "$$bin"' EXIT; \
@@ -178,7 +203,7 @@ test-firmware-update:
 			tests/firmware_update_mock_test.c \
 			-Wl,--wrap=open -Wl,--wrap=write -Wl,--wrap=close \
 			-Wl,--wrap=ioctl -Wl,--wrap=umount2 -Wl,--wrap=fsync \
-			-Wl,--wrap=reboot -o "$$bin"; \
+			-Wl,--wrap=reboot -Wl,--wrap=mlockall -o "$$bin"; \
 		"$$bin"
 
 test-hardware-watchdog:
@@ -209,6 +234,12 @@ test-watchdog:
 test-wifi-portal:
 	sh tests/wifi_portal_test.sh
 
+test-image-tools:
+	sh tests/image_tools_test.sh
+
+test-boot-scripts:
+	sh tests/boot_scripts_test.sh
+
 coverage:
 	python3 tests/code_coverage.py
 
@@ -216,6 +247,9 @@ verify: test verify-image
 
 verify-image:
 	@scripts/verify_image.sh
+
+verify-abi:
+	@DOCKER_IMAGE=$(BUILD_IMAGE) scripts/verify_binary_abi.sh
 
 deploy-runtime: build-media
 	@WIBOX_IP=$(WIBOX_IP) WIBOX_USER=$(WIBOX_USER) WIBOX_PASS=$(WIBOX_PASS) \
@@ -254,6 +288,7 @@ pack:
 	rm -f $(BUILD_DIR)/patched 2>/dev/null
 	mkdir -p release
 	mkcramfs -e 0 -v $(BUILD_DIR) release/image-$(DATE)
+	scripts/pad_image.sh release/image-$(DATE)
 	ln -sf image-$(DATE) release/latest
 	@echo ""
 	@echo "=== BUILD DONE ==="
@@ -282,6 +317,7 @@ help:
 	@echo "  make coverage        Measure line/branch coverage and enforce thresholds"
 	@echo "  make verify          Run local tests and verify release/latest"
 	@echo "  make verify-image    Inspect release/latest contents"
+	@echo "  make verify-abi      Check cross-built binaries keep the device ELF/ABI"
 	@echo "  make clean           Remove local build artifacts"
 	@echo ""
 	@echo "Device development:"

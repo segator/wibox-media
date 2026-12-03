@@ -1,8 +1,10 @@
 #include "config.h"
+#include "video_osd.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <unistd.h>
 
 #define THIS_FILE "config"
 
@@ -25,6 +27,17 @@ static char* trim_whitespace(char* str) {
     return str;
 }
 
+/* RFC 6184 profile-level-id: exactly six hex digits. */
+static int config_is_profile_level_id(const char* value) {
+    int i;
+
+    if (!value) return 0;
+    for (i = 0; i < 6; i++) {
+        if (!isxdigit((unsigned char)value[i])) return 0;
+    }
+    return value[6] == '\0';
+}
+
 void config_init_defaults(wibox_config_t* config) {
     if (!config) return;
 
@@ -35,6 +48,12 @@ void config_init_defaults(wibox_config_t* config) {
     config->outgoing_call_timeout = 60;
     config->sip_port = 5060;
     config->rtp_port = 8000;
+    config->sip_incoming_calls_enabled = 1;
+    strcpy(config->sip_allowed_peers, "auto");
+    config->sip_incoming_requires_ring_ms = 0;
+    config->sip_incoming_block_after_hangup_ms = 0;
+    config->hangup_on_door_unlock_delay_ms = 0;
+    config->developer_simulated_ding_opens_panel = 0;
     config->video_enabled = 0;
     config->video_rtp_port = 8002;
     config->video_payload_type = 96;
@@ -43,6 +62,18 @@ void config_init_defaults(wibox_config_t* config) {
     config->video_idr_interval = 1;
     config->video_brc_mode = 0;
     config->video_rtsp_periodic_idr_ms = 0;
+    snprintf(config->video_h264_profile_level_id,
+             sizeof(config->video_h264_profile_level_id), "%s", "42e01e");
+    config->video_secondary_enabled = 0;
+    config->video_secondary_max_ms = VIDEO_SECONDARY_DEFAULT_MS;
+    config->video_osd_status_enabled = 0;
+    config->video_osd_connecting_ms = VIDEO_OSD_CONNECTING_MS_DEFAULT;
+    snprintf(config->video_osd_text_idle, sizeof(config->video_osd_text_idle), "%s",
+             VIDEO_OSD_TEXT_IDLE_DEFAULT);
+    snprintf(config->video_osd_text_connecting, sizeof(config->video_osd_text_connecting),
+             "%s", VIDEO_OSD_TEXT_CONNECTING_DEFAULT);
+    config->monitor_enabled = 0;
+    config->monitor_max_seconds = MONITOR_DEFAULT_SECONDS;
     config->ring_snapshot_delay_ms = 2000;
     config->video_recording_enabled = 0;
     strcpy(config->video_recording_path, "/tmp/wibox-last-call.h264");
@@ -51,6 +82,12 @@ void config_init_defaults(wibox_config_t* config) {
     config->rtsp_port = 8554;
     config->rtsp_auth_user[0] = '\0';
     config->rtsp_auth_pass[0] = '\0';
+    config->rtsp_intercom_line_enabled = 0;  /* off: never occupy the shared bus by default */
+    config->rtsp_intercom_line_max_seconds = 180;
+    config->rtsp_backchannel_enabled = 1;
+    config->rtsp_backchannel_requires_line = 1;
+    config->audio_silence_recovery_enabled = 1;
+    config->audio_silence_reboot_enabled = 0;
 
     // Pipe Configuration
     strcpy(config->sip_listen_pipe, "/tmp/pipe_sip");
@@ -93,6 +130,33 @@ void config_init_defaults(wibox_config_t* config) {
     config->audio_line_mute_ms = 900;
 }
 
+int config_clamp_video_secondary_max_ms(int value_ms) {
+    if (value_ms < VIDEO_SECONDARY_MIN_MS) return VIDEO_SECONDARY_MIN_MS;
+    if (value_ms > VIDEO_SECONDARY_MAX_MS) return VIDEO_SECONDARY_MAX_MS;
+    return value_ms;
+}
+
+/* Bounded copy that never ends inside a UTF-8 multi-byte sequence. The
+ * 32-character limit is applied by video_osd_text_normalize() at runtime. */
+static void config_copy_utf8(char* out, size_t out_size, const char* value) {
+    size_t len = strlen(value);
+
+    if (len >= out_size) {
+        len = out_size - 1;
+        while (len > 0 && ((unsigned char)value[len] & 0xC0) == 0x80) {
+            len--;
+        }
+    }
+    memcpy(out, value, len);
+    out[len] = '\0';
+}
+
+int config_clamp_monitor_max_seconds(int value_seconds) {
+    if (value_seconds < MONITOR_MIN_SECONDS) return MONITOR_MIN_SECONDS;
+    if (value_seconds > MONITOR_MAX_SECONDS) return MONITOR_MAX_SECONDS;
+    return value_seconds;
+}
+
 static int parse_config_line(const char* line, wibox_config_t* config) {
     char key[256], value[256];
     char* equals_pos;
@@ -115,10 +179,13 @@ static int parse_config_line(const char* line, wibox_config_t* config) {
         return -1;
     }
 
-    // Split key and value
+    // Split key and value. Bounded copies: a long line (line_copy is 512) could
+    // otherwise strcpy more than key/value hold (256 each) and smash the stack.
     *equals_pos = '\0';
-    strcpy(key, trim_whitespace(trimmed));
-    strcpy(value, trim_whitespace(equals_pos + 1));
+    strncpy(key, trim_whitespace(trimmed), sizeof(key) - 1);
+    key[sizeof(key) - 1] = '\0';
+    strncpy(value, trim_whitespace(equals_pos + 1), sizeof(value) - 1);
+    value[sizeof(value) - 1] = '\0';
 
     // Remove quotes from value if present
     if ((value[0] == '"' && value[strlen(value)-1] == '"') ||
@@ -141,6 +208,19 @@ static int parse_config_line(const char* line, wibox_config_t* config) {
         config->sip_port = atoi(value);
     } else if (strcmp(key, "rtp_port") == 0) {
         config->rtp_port = atoi(value);
+    } else if (strcmp(key, "sip_incoming_calls_enabled") == 0) {
+        config->sip_incoming_calls_enabled = atoi(value) ? 1 : 0;
+    } else if (strcmp(key, "sip_incoming_requires_ring_ms") == 0) {
+        config->sip_incoming_requires_ring_ms = atoi(value);
+    } else if (strcmp(key, "sip_incoming_block_after_hangup_ms") == 0) {
+        config->sip_incoming_block_after_hangup_ms = atoi(value);
+    } else if (strcmp(key, "hangup_on_door_unlock_delay_ms") == 0) {
+        config->hangup_on_door_unlock_delay_ms = atoi(value);
+    } else if (strcmp(key, "developer_simulated_ding_opens_panel") == 0) {
+        config->developer_simulated_ding_opens_panel = atoi(value) ? 1 : 0;
+    } else if (strcmp(key, "sip_allowed_peers") == 0) {
+        strncpy(config->sip_allowed_peers, value, sizeof(config->sip_allowed_peers) - 1);
+        config->sip_allowed_peers[sizeof(config->sip_allowed_peers) - 1] = '\0';
     } else if (strcmp(key, "video_enabled") == 0) {
         config->video_enabled = atoi(value);
     } else if (strcmp(key, "video_rtp_port") == 0) {
@@ -157,6 +237,36 @@ static int parse_config_line(const char* line, wibox_config_t* config) {
         config->video_brc_mode = atoi(value);
     } else if (strcmp(key, "video_rtsp_periodic_idr_ms") == 0) {
         config->video_rtsp_periodic_idr_ms = atoi(value);
+    } else if (strcmp(key, "video_h264_profile_level_id") == 0) {
+        if (config_is_profile_level_id(value)) {
+            snprintf(config->video_h264_profile_level_id,
+                     sizeof(config->video_h264_profile_level_id), "%.6s", value);
+        }
+    } else if (strcmp(key, "video_secondary_enabled") == 0) {
+        config->video_secondary_enabled = atoi(value) ? 1 : 0;
+    } else if (strcmp(key, "video_secondary_max_ms") == 0) {
+        config->video_secondary_max_ms =
+            config_clamp_video_secondary_max_ms(atoi(value));
+    } else if (strcmp(key, "video_osd_status_enabled") == 0) {
+        config->video_osd_status_enabled = atoi(value) ? 1 : 0;
+    } else if (strcmp(key, "video_osd_connecting_ms") == 0) {
+        config->video_osd_connecting_ms = atoi(value);
+        if (config->video_osd_connecting_ms < 0) {
+            config->video_osd_connecting_ms = 0;
+        } else if (config->video_osd_connecting_ms > VIDEO_OSD_CONNECTING_MS_MAX) {
+            config->video_osd_connecting_ms = VIDEO_OSD_CONNECTING_MS_MAX;
+        }
+    } else if (strcmp(key, "video_osd_text_idle") == 0) {
+        config_copy_utf8(config->video_osd_text_idle,
+                         sizeof(config->video_osd_text_idle), value);
+    } else if (strcmp(key, "video_osd_text_connecting") == 0) {
+        config_copy_utf8(config->video_osd_text_connecting,
+                         sizeof(config->video_osd_text_connecting), value);
+    } else if (strcmp(key, "monitor_enabled") == 0) {
+        config->monitor_enabled = atoi(value) ? 1 : 0;
+    } else if (strcmp(key, "monitor_max_seconds") == 0) {
+        config->monitor_max_seconds =
+            config_clamp_monitor_max_seconds(atoi(value));
     } else if (strcmp(key, "ring_snapshot_delay_ms") == 0) {
         config->ring_snapshot_delay_ms = atoi(value);
     } else if (strcmp(key, "video_recording_enabled") == 0) {
@@ -176,6 +286,23 @@ static int parse_config_line(const char* line, wibox_config_t* config) {
     } else if (strcmp(key, "rtsp_auth_pass") == 0) {
         strncpy(config->rtsp_auth_pass, value, sizeof(config->rtsp_auth_pass) - 1);
         config->rtsp_auth_pass[sizeof(config->rtsp_auth_pass) - 1] = '\0';
+    } else if (strcmp(key, "rtsp_intercom_line_enabled") == 0) {
+        config->rtsp_intercom_line_enabled = atoi(value) ? 1 : 0;
+    } else if (strcmp(key, "rtsp_intercom_line_max_seconds") == 0) {
+        config->rtsp_intercom_line_max_seconds = atoi(value);
+        if (config->rtsp_intercom_line_max_seconds < 0) {
+            config->rtsp_intercom_line_max_seconds = 0;
+        } else if (config->rtsp_intercom_line_max_seconds > 3600) {
+            config->rtsp_intercom_line_max_seconds = 3600;
+        }
+    } else if (strcmp(key, "rtsp_backchannel_enabled") == 0) {
+        config->rtsp_backchannel_enabled = atoi(value) ? 1 : 0;
+    } else if (strcmp(key, "rtsp_backchannel_requires_line") == 0) {
+        config->rtsp_backchannel_requires_line = atoi(value) ? 1 : 0;
+    } else if (strcmp(key, "audio_silence_recovery_enabled") == 0) {
+        config->audio_silence_recovery_enabled = atoi(value) ? 1 : 0;
+    } else if (strcmp(key, "audio_silence_reboot_enabled") == 0) {
+        config->audio_silence_reboot_enabled = atoi(value) ? 1 : 0;
     } else if (strcmp(key, "video_bridge_path") == 0) {
         return 0; /* legacy standalone video bridge config, ignored */
     } else if (strcmp(key, "audio_ai_pipe") == 0) {
@@ -326,6 +453,14 @@ void config_print(const wibox_config_t* config) {
     printf("outgoing_call_timeout = %d\n", config->outgoing_call_timeout);
     printf("sip_port = %d\n", config->sip_port);
     printf("rtp_port = %d\n", config->rtp_port);
+    printf("sip_incoming_calls_enabled = %d\n", config->sip_incoming_calls_enabled);
+    printf("sip_allowed_peers = %s\n", config->sip_allowed_peers);
+    printf("sip_incoming_requires_ring_ms = %d\n", config->sip_incoming_requires_ring_ms);
+    printf("sip_incoming_block_after_hangup_ms = %d\n",
+           config->sip_incoming_block_after_hangup_ms);
+    printf("hangup_on_door_unlock_delay_ms = %d\n", config->hangup_on_door_unlock_delay_ms);
+    printf("developer_simulated_ding_opens_panel = %d\n",
+           config->developer_simulated_ding_opens_panel);
     printf("video_enabled = %d\n", config->video_enabled);
     printf("video_rtp_port = %d\n", config->video_rtp_port);
     printf("video_payload_type = %d\n", config->video_payload_type);
@@ -334,6 +469,15 @@ void config_print(const wibox_config_t* config) {
     printf("video_idr_interval = %d\n", config->video_idr_interval);
     printf("video_brc_mode = %d\n", config->video_brc_mode);
     printf("video_rtsp_periodic_idr_ms = %d\n", config->video_rtsp_periodic_idr_ms);
+    printf("video_h264_profile_level_id = %s\n", config->video_h264_profile_level_id);
+    printf("video_secondary_enabled = %d\n", config->video_secondary_enabled);
+    printf("video_secondary_max_ms = %d\n", config->video_secondary_max_ms);
+    printf("video_osd_status_enabled = %d\n", config->video_osd_status_enabled);
+    printf("video_osd_connecting_ms = %d\n", config->video_osd_connecting_ms);
+    printf("video_osd_text_idle = %s\n", config->video_osd_text_idle);
+    printf("video_osd_text_connecting = %s\n", config->video_osd_text_connecting);
+    printf("monitor_enabled = %d\n", config->monitor_enabled);
+    printf("monitor_max_seconds = %d\n", config->monitor_max_seconds);
     printf("ring_snapshot_delay_ms = %d\n", config->ring_snapshot_delay_ms);
     printf("video_recording_enabled = %d\n", config->video_recording_enabled);
     printf("video_recording_path = %s\n", config->video_recording_path);
@@ -342,6 +486,12 @@ void config_print(const wibox_config_t* config) {
     printf("rtsp_port = %d\n", config->rtsp_port);
     printf("rtsp_auth_user = %s\n", config->rtsp_auth_user);
     printf("rtsp_auth_pass = %s\n", config->rtsp_auth_pass[0] ? "[set]" : "");
+    printf("rtsp_intercom_line_enabled = %d\n", config->rtsp_intercom_line_enabled);
+    printf("rtsp_intercom_line_max_seconds = %d\n", config->rtsp_intercom_line_max_seconds);
+    printf("rtsp_backchannel_enabled = %d\n", config->rtsp_backchannel_enabled);
+    printf("rtsp_backchannel_requires_line = %d\n", config->rtsp_backchannel_requires_line);
+    printf("audio_silence_recovery_enabled = %d\n", config->audio_silence_recovery_enabled);
+    printf("audio_silence_reboot_enabled = %d\n", config->audio_silence_reboot_enabled);
     printf("sip_listen_pipe = %s\n", config->sip_listen_pipe);
     printf("ding_message = %s\n", config->ding_message);
     printf("serial_listener_enabled = %d\n", config->serial_listener_enabled);
@@ -370,4 +520,118 @@ void config_print(const wibox_config_t* config) {
     printf("audio_output_volume_percent = %d\n", config->audio_output_volume_percent);
     printf("audio_line_mute_ms = %d\n", config->audio_line_mute_ms);
     printf("============================\n");
+}
+
+int config_validate_github_repo(const char* input, char* out, size_t out_size) {
+    const char* start;
+    const char* end;
+    const char* slash = NULL;
+    const char* p;
+    size_t owner_len;
+    size_t repo_len;
+
+    if (!input || !out || out_size == 0) {
+        return -1;
+    }
+    start = input;
+    while (isspace((unsigned char)*start)) start++;
+    end = start + strlen(start);
+    while (end > start && isspace((unsigned char)end[-1])) end--;
+
+    for (p = start; p < end; p++) {
+        if (*p == '/') {
+            if (slash) return -1;              /* extra slash */
+            slash = p;
+        } else if (!isalnum((unsigned char)*p) && *p != '-' &&
+                   *p != '.' && *p != '_') {
+            return -1;                         /* space, ':', '@', ... */
+        }
+    }
+    if (!slash) {
+        return -1;
+    }
+    owner_len = (size_t)(slash - start);
+    repo_len = (size_t)(end - slash - 1);
+    if (owner_len < 1 || owner_len > 39 || start[0] == '-' || slash[-1] == '-') {
+        return -1;
+    }
+    for (p = start; p < slash; p++) {
+        if (!isalnum((unsigned char)*p) && *p != '-') return -1;
+    }
+    if (repo_len < 1 || repo_len > 100) {
+        return -1;
+    }
+    for (p = slash + 1; p + 1 < end; p++) {
+        if (p[0] == '.' && p[1] == '.') return -1;
+    }
+    if (repo_len == 1 && slash[1] == '.') {
+        return -1;
+    }
+    if ((size_t)(end - start) + 1 > out_size) {
+        return -1;
+    }
+    memcpy(out, start, (size_t)(end - start));
+    out[end - start] = '\0';
+    return 0;
+}
+
+static int config_line_has_key(const char* line, const char* key) {
+    size_t key_len = strlen(key);
+
+    while (isspace((unsigned char)*line)) line++;
+    if (strncmp(line, key, key_len) != 0) {
+        return 0;
+    }
+    line += key_len;
+    while (*line == ' ' || *line == '\t') line++;
+    return *line == '=';
+}
+
+int config_set_value(const char* config_file, const char* key, const char* value) {
+    char tmp_path[512];
+    char line[512];
+    FILE* in;
+    FILE* out;
+    int replaced = 0;
+    int ok = 1;
+
+    if (!config_file || !key || !key[0] || !value ||
+        strpbrk(value, "\r\n") || strpbrk(key, "=\r\n")) {
+        return -1;
+    }
+    if (snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", config_file) >= (int)sizeof(tmp_path)) {
+        return -1;
+    }
+    out = fopen(tmp_path, "w");
+    if (!out) {
+        printf("%s: cannot write %s\n", THIS_FILE, tmp_path);
+        return -1;
+    }
+    in = fopen(config_file, "r");
+    while (in && fgets(line, sizeof(line), in)) {
+        if (!replaced && config_line_has_key(line, key)) {
+            ok &= fprintf(out, "%s=%s\n", key, value) > 0;
+            replaced = 1;
+            continue;
+        }
+        ok &= fputs(line, out) >= 0;
+        if (!strchr(line, '\n') && feof(in)) {   /* last line had no newline */
+            ok &= fputc('\n', out) != EOF;
+        }
+    }
+    if (in) {
+        fclose(in);
+    }
+    if (!replaced) {
+        ok &= fprintf(out, "%s=%s\n", key, value) > 0;
+    }
+    ok &= fflush(out) == 0;
+    ok &= fsync(fileno(out)) == 0;
+    ok &= fclose(out) == 0;
+    if (!ok || rename(tmp_path, config_file) != 0) {
+        unlink(tmp_path);
+        printf("%s: failed to save %s to %s\n", THIS_FILE, key, config_file);
+        return -1;
+    }
+    return 0;
 }
